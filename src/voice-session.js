@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { Logger } from "./logger.js";
 
 export class VoiceSession extends DurableObject {
   constructor(ctx, env) {
@@ -6,6 +7,9 @@ export class VoiceSession extends DurableObject {
 
     this.ctx = ctx;
     this.env = env;
+
+    // Initialize logger
+    this.log = new Logger('VoiceSession');
 
     // WebSocket connections
     this.clientWs = null;
@@ -22,16 +26,20 @@ export class VoiceSession extends DurableObject {
     this.ttsBuffer = new Uint8Array(0);
     this.ttsChunkCount = 0;
 
-    // Timing measurements
+    // Timing measurements - old system (for logging)
     this.turnStartTime = null;
     this.ttfaTime = null;
+
+    // Pipeline timing tracking (new comprehensive system)
+    this.pipelineTimings = null;
+    this.sttDuration = null;
 
     // Conversation state
     this.conversationHistory = [
       { role: "system", content: "You are a helpful, concise AI assistant. Keep responses brief and conversational. You are talking to the user through an audio call, your harness translates their voice to you, and your responses back to speech." }
     ];
 
-    console.log('[VoiceSession] Initialized');
+    this.log.info('Initialized');
   }
 
   async fetch(request) {
@@ -48,7 +56,7 @@ export class VoiceSession extends DurableObject {
     this.ctx.acceptWebSocket(server);
     this.clientWs = server;
 
-    console.log('[VoiceSession] Client WebSocket accepted');
+    this.log.info('Client WebSocket accepted');
 
     // Initialize Cartesia connections
     await this.initCartesiaConnections();
@@ -73,7 +81,7 @@ export class VoiceSession extends DurableObject {
     this.cartesiaSttWs = new WebSocket(sttUrl);
 
     this.cartesiaSttWs.addEventListener('open', () => {
-      console.log('[STT] Connected with config in URL');
+      this.log.info('STT connected with config in URL');
     });
 
     this.cartesiaSttWs.addEventListener('message', (event) => {
@@ -81,8 +89,13 @@ export class VoiceSession extends DurableObject {
         const data = JSON.parse(event.data);
 
         if (data.type === "transcript" && data.is_final) {
-          console.log('[STT] Transcript:', data.text);
-          console.log(`[TIMING] 🎤 STT duration: ${data.duration ? (data.duration * 1000).toFixed(0) : 'N/A'}ms`);
+          this.log.info('STT transcript', { text: data.text });
+
+          // Store STT duration from Cartesia metadata
+          if (data.duration) {
+            this.sttDuration = Math.round(data.duration * 1000);
+            this.log.timing('🎤 STT duration', this.sttDuration);
+          }
 
           // Send transcript to client UI
           if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
@@ -94,7 +107,7 @@ export class VoiceSession extends DurableObject {
 
           this.handleTranscript(data.text);
         } else if (data.type === "error") {
-          console.error('[STT] Error:', data);
+          this.log.error('STT error', data);
 
           // Send error to client UI
           if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
@@ -104,19 +117,19 @@ export class VoiceSession extends DurableObject {
             }));
           }
         } else if (data.type === "done") {
-          console.log('[STT] Session ended');
+          this.log.info('STT session ended');
         }
       } catch (error) {
-        console.error('[STT] Parse error:', error);
+        this.log.error('STT parse error', error);
       }
     });
 
     this.cartesiaSttWs.addEventListener('error', (error) => {
-      console.error('[STT] WebSocket error:', error);
+      this.log.error('STT WebSocket error', error);
     });
 
     this.cartesiaSttWs.addEventListener('close', (event) => {
-      console.log('[STT] WebSocket closed:', event.code, event.reason);
+      this.log.info('STT WebSocket closed', { code: event.code, reason: event.reason });
     });
 
     // Initialize TTS WebSocket
@@ -125,7 +138,7 @@ export class VoiceSession extends DurableObject {
     this.cartesiaTtsWs = new WebSocket(ttsUrl);
 
     this.cartesiaTtsWs.addEventListener('open', () => {
-      console.log('[TTS] Connected - ready to receive text');
+      this.log.info('TTS connected - ready to receive text');
     });
 
     this.cartesiaTtsWs.addEventListener('message', (event) => {
@@ -136,14 +149,15 @@ export class VoiceSession extends DurableObject {
         if (data.type === "chunk" && data.data) {
           // Filter chunks by context_id to prevent audio mixing on interrupts
           if (data.context_id !== this.currentContextId) {
-            console.log('[TTS] Skipping chunk from old context:', data.context_id);
+            this.log.info('TTS skipping chunk from old context', { contextId: data.context_id });
             return;
           }
 
           // Track Time To First Audio (backend received first TTS chunk)
           if (!this.ttfaTime && this.turnStartTime) {
             this.ttfaTime = Date.now() - this.turnStartTime;
-            console.log(`[TIMING] 🔊 TTFA (TTS First Audio from Cartesia): ${this.ttfaTime}ms from transcript`);
+            this.pipelineTimings.ttsFirstAudioAt = Date.now();
+            this.log.timing('🔊 TTFA (TTS First Audio from Cartesia)', this.ttfaTime);
           }
 
           // Decode Base64 audio to binary
@@ -171,13 +185,44 @@ export class VoiceSession extends DurableObject {
 
             if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
               const sendTime = Date.now();
+
+              // Send pipeline metadata BEFORE first audio chunk
+              if (this.ttsChunkCount === 0 && this.pipelineTimings) {
+                this.pipelineTimings.firstAudioSentAt = sendTime;
+
+                // Calculate durations
+                const durations = {
+                  stt: this.pipelineTimings.sttDuration,
+                  llmTTFT: this.pipelineTimings.llmFirstTokenAt - this.pipelineTimings.transcriptReceivedAt,
+                  llmTotal: this.pipelineTimings.llmCompleteAt - this.pipelineTimings.transcriptReceivedAt,
+                  ttsTTFA: this.pipelineTimings.ttsFirstAudioAt - this.pipelineTimings.llmFirstTokenAt,
+                  backendBuffering: sendTime - this.pipelineTimings.ttsFirstAudioAt,
+                  backendTotal: sendTime - this.pipelineTimings.transcriptReceivedAt
+                };
+
+                // Send metadata message with timing data
+                this.clientWs.send(JSON.stringify({
+                  type: 'pipeline_metadata',
+                  durations: durations,
+                  timestamps: {
+                    transcriptReceivedAt: this.pipelineTimings.transcriptReceivedAt,
+                    firstAudioSentAt: sendTime
+                  }
+                }));
+
+                this.log.info('Sent pipeline metadata to client', durations);
+              }
+
+              // Now send the audio chunk
               this.clientWs.send(chunk.buffer);
 
               if (this.ttsChunkCount === 0 && this.turnStartTime) {
                 const timeToFirstChunkSent = sendTime - this.turnStartTime;
-                console.log(`[TTS] 🔊 Sent FIRST buffered chunk to client: ${chunk.length} bytes (${(chunk.length / 2 / 24000 * 1000).toFixed(0)}ms audio) - ${timeToFirstChunkSent}ms from transcript`);
+                const audioDurationMs = Math.round(chunk.length / 2 / 24000 * 1000);
+                this.log.info(`🔊 Sent FIRST buffered chunk to client: ${chunk.length} bytes (${audioDurationMs}ms audio) - ${timeToFirstChunkSent}ms from transcript`);
               } else {
-                console.log(`[TTS] 🔊 Sent buffered chunk ${this.ttsChunkCount}: ${chunk.length} bytes (${(chunk.length / 2 / 24000 * 1000).toFixed(0)}ms)`);
+                const audioDurationMs = Math.round(chunk.length / 2 / 24000 * 1000);
+                this.log.info(`🔊 Sent buffered chunk ${this.ttsChunkCount}: ${chunk.length} bytes (${audioDurationMs}ms)`);
               }
             }
 
@@ -185,13 +230,13 @@ export class VoiceSession extends DurableObject {
           }
 
         } else if (data.type === "done" && data.done) {
-          console.log('[TTS] 🎬 Generation complete');
+          this.log.info('TTS 🎬 Generation complete');
 
           // Flush remaining buffer
           if (this.ttsBuffer.length > 0) {
             if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
               this.clientWs.send(this.ttsBuffer.buffer);
-              console.log(`[TTS] 🔊 Flushed final chunk: ${this.ttsBuffer.length} bytes`);
+              this.log.info(`TTS 🔊 Flushed final chunk: ${this.ttsBuffer.length} bytes`);
             }
           }
 
@@ -200,19 +245,19 @@ export class VoiceSession extends DurableObject {
           this.ttsChunkCount = 0;
 
         } else if (data.type === "error") {
-          console.error('[TTS] Error:', data);
+          this.log.error('TTS error', data);
         }
       } catch (error) {
-        console.error('[TTS] Parse error:', error);
+        this.log.error('TTS parse error', error);
       }
     });
 
     this.cartesiaTtsWs.addEventListener('error', (error) => {
-      console.error('[TTS] WebSocket error:', error);
+      this.log.error('TTS WebSocket error', error);
     });
 
     this.cartesiaTtsWs.addEventListener('close', (event) => {
-      console.log('[TTS] WebSocket closed:', event.code, event.reason);
+      this.log.info('TTS WebSocket closed', { code: event.code, reason: event.reason });
     });
   }
 
@@ -227,7 +272,7 @@ export class VoiceSession extends DurableObject {
       try {
         const data = JSON.parse(message);
         if (data.type === "interrupt") {
-          console.log('[Session] Interrupt received - canceling');
+          this.log.info('Interrupt received - canceling');
 
           // Cancel Groq fetch
           if (this.groqAbortController) {
@@ -244,7 +289,7 @@ export class VoiceSession extends DurableObject {
           }
         }
       } catch (error) {
-        console.error('[Session] Failed to parse control message:', error);
+        this.log.error('Failed to parse control message', error);
       }
     }
   }
@@ -257,8 +302,19 @@ export class VoiceSession extends DurableObject {
     const startTime = Date.now();
     this.turnStartTime = startTime;
     this.ttfaTime = null;
-    console.log(`[TIMING] ⏱️ Backend received transcript: "${text}"`);
-    console.log(`[TIMING] ⏱️ Starting pipeline at ${new Date().toISOString()}`);
+    this.log.info(`⏱️ Backend received transcript: "${text}"`);
+    this.log.info(`⏱️ Starting pipeline at ${new Date().toISOString()}`);
+
+    // Initialize pipeline timing tracking for this turn
+    this.pipelineTimings = {
+      transcriptReceivedAt: startTime,
+      sttDuration: this.sttDuration || null,
+      llmStartAt: null,
+      llmFirstTokenAt: null,
+      llmCompleteAt: null,
+      ttsFirstAudioAt: null,
+      firstAudioSentAt: null
+    };
 
     // Reset TTS buffer state for new turn
     this.ttsBuffer = new Uint8Array(0);
@@ -267,11 +323,14 @@ export class VoiceSession extends DurableObject {
     // Add user message to conversation history
     this.conversationHistory.push({ role: "user", content: text });
 
-    console.log('[LLM] Sending to Groq:', text);
+    this.log.info('LLM sending to Groq', { text });
 
     try {
       // Create AbortController for canceling Groq request
       this.groqAbortController = new AbortController();
+
+      // Track LLM start time
+      this.pipelineTimings.llmStartAt = Date.now();
 
       // Stream LLM response from Groq
       const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -291,12 +350,12 @@ export class VoiceSession extends DurableObject {
       });
 
       if (!response.ok) {
-        console.error('[LLM] Error:', response.status, response.statusText);
+        this.log.error('LLM error', { status: response.status, statusText: response.statusText });
         return;
       }
 
       const groqResponseTime = Date.now();
-      console.log(`[TIMING] ⚡ Groq response started: ${groqResponseTime - startTime}ms`);
+      this.log.timing('⚡ Groq response started', groqResponseTime - startTime);
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -335,7 +394,8 @@ export class VoiceSession extends DurableObject {
 
                 if (!firstTokenTime) {
                   firstTokenTime = Date.now();
-                  console.log(`[TIMING] 🎯 TTFT (Time To First Token): ${firstTokenTime - startTime}ms`);
+                  this.pipelineTimings.llmFirstTokenAt = firstTokenTime;
+                  this.log.metric('TTFT (Time To First Token)', firstTokenTime - startTime);
                 }
 
                 assistantMessage += content;
@@ -364,7 +424,7 @@ export class VoiceSession extends DurableObject {
                 }
               }
             } catch (e) {
-              console.error('[LLM] Parse error:', e, 'Line:', json);
+              this.log.error('LLM parse error', { error: e, line: json });
             }
           }
         }
@@ -394,23 +454,24 @@ export class VoiceSession extends DurableObject {
       }
 
       const completionTime = Date.now();
+      this.pipelineTimings.llmCompleteAt = completionTime;
       const totalTime = completionTime - startTime;
       const tokensPerSecond = Math.round(tokenCount / (totalTime / 1000));
 
-      console.log(`[TIMING] ✅ LLM stream complete: ${totalTime}ms (${tokenCount} tokens, ${tokensPerSecond} tok/s)`);
-      console.log(`[TIMING] 📊 Backend pipeline summary:`);
-      console.log(`  - Groq response start: ${groqResponseTime - startTime}ms`);
+      this.log.info(`✅ LLM stream complete: ${totalTime}ms (${tokenCount} tokens, ${tokensPerSecond} tok/s)`);
+      this.log.info('📊 Backend pipeline summary:');
+      this.log.info(`  - Groq response start: ${groqResponseTime - startTime}ms`);
       if (firstTokenTime) {
-        console.log(`  - TTFT (First Token): ${firstTokenTime - startTime}ms`);
+        this.log.info(`  - TTFT (First Token): ${firstTokenTime - startTime}ms`);
       }
       if (this.ttfaTime) {
-        console.log(`  - TTFA (First Audio from TTS): ${this.ttfaTime}ms`);
+        this.log.info(`  - TTFA (First Audio from TTS): ${this.ttfaTime}ms`);
       }
-      console.log(`  - Total backend time: ${totalTime}ms`);
+      this.log.info(`  - Total backend time: ${totalTime}ms`);
 
       // Save assistant response to history
       this.conversationHistory.push({ role: "assistant", content: assistantMessage });
-      console.log('[LLM] Response complete:', assistantMessage.substring(0, 100) + '...');
+      this.log.info('LLM response complete', { preview: assistantMessage.substring(0, 100) + '...' });
 
       // Send response to client UI
       if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
@@ -423,11 +484,11 @@ export class VoiceSession extends DurableObject {
     } catch (error) {
       // Handle abort gracefully (not an error)
       if (error.name === 'AbortError') {
-        console.log('[LLM] Request aborted');
+        this.log.info('LLM request aborted');
         return;
       }
 
-      console.error('[LLM] Error:', error);
+      this.log.error('LLM error', error);
 
       // Send error to client UI
       if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
@@ -440,7 +501,7 @@ export class VoiceSession extends DurableObject {
   }
 
   webSocketClose(ws, code, reason, wasClean) {
-    console.log('[Session] WebSocket closed:', code, reason);
+    this.log.info('WebSocket closed', { code, reason, wasClean });
 
     // Cleanup Cartesia connections
     if (this.cartesiaSttWs) {
@@ -457,6 +518,6 @@ export class VoiceSession extends DurableObject {
   }
 
   webSocketError(ws, error) {
-    console.error('[Session] WebSocket error:', error);
+    this.log.error('WebSocket error', error);
   }
 }

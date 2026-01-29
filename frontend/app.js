@@ -22,6 +22,14 @@ let userSpeechEndTime = null; // When user stopped speaking
 let firstAudioPlayTime = null; // When first audio actually plays
 let waitingForNewTurn = false; // Flag to ignore old audio chunks
 
+// Component latency storage for telemetry
+let lastSttLatency = null;
+let lastAudioReceivedLatency = null;
+
+// Pipeline metadata from backend
+let pipelineMetadata = null;
+let metadataReceivedAt = null;
+
 // Handle user speech start (interrupt)
 function handleUserSpeechStart() {
   if (!ws || !isConnected) return;
@@ -121,8 +129,13 @@ async function startCall() {
           userSpeechEndTime = performance.now();
           waitingForNewTurn = true; // Flag that we're waiting for new audio
           firstAudioPlayTime = null; // Reset for new measurement
-          console.log('[VAD] 🛑 User stopped speaking at ' + userSpeechEndTime.toFixed(0) + 'ms');
-          console.log('[TIMING] ⏱️ === NEW TURN STARTED - Waiting for transcript + audio ===');
+          // Reset component latencies
+          lastSttLatency = null;
+          lastAudioReceivedLatency = null;
+          pipelineMetadata = null;
+          metadataReceivedAt = null;
+          console.log('[VAD] 🛑 User stopped speaking at ' + userSpeechEndTime.toFixed(0) + 'ms (performance.now())');
+          console.log('[TIMING] ⏱️ === NEW TURN - Measuring latency ===');
         },
         positiveSpeechThreshold: 0.7,
         minSpeechFrames: 3,
@@ -159,32 +172,29 @@ async function startCall() {
     ws.onmessage = async (event) => {
       if (event.data instanceof ArrayBuffer) {
         // Audio from TTS
-        const receiveTime = performance.now();
 
-        // Only measure latency for FIRST audio of NEW turn (after transcript)
-        if (userSpeechEndTime && waitingForNewTurn && !firstAudioPlayTime) {
-          const endToEndLatency = receiveTime - userSpeechEndTime;
-          console.log('[TIMING] 🎯 END-TO-END LATENCY: ' + endToEndLatency.toFixed(0) + 'ms (speech end → first NEW audio received)');
-          console.log('[TIMING] 🎯 This includes: STT processing + network + LLM + TTS + network back');
-          firstAudioPlayTime = receiveTime;
-          waitingForNewTurn = false; // Stop measuring for this turn
-        }
-
-        playAudio(event.data);
+        // ONLY measure the FIRST audio chunk, ignore all others
+        const shouldMeasure = (userSpeechEndTime && waitingForNewTurn && !firstAudioPlayTime && pipelineMetadata);
+        playAudio(event.data, shouldMeasure);
       } else {
         // Control message (transcript, error, etc.)
         try {
           const data = JSON.parse(event.data);
 
           if (data.type === 'transcript') {
-            const transcriptReceivedTime = performance.now();
+            const transcriptTime = performance.now();
             if (userSpeechEndTime && waitingForNewTurn) {
-              const sttLatency = transcriptReceivedTime - userSpeechEndTime;
-              console.log('[TIMING] 📝 STT latency: ' + sttLatency.toFixed(0) + 'ms (speech end → transcript)');
-              console.log('[TIMING] ⏳ Waiting for first audio chunk from NEW response...');
+              const sttLatency = transcriptTime - userSpeechEndTime;
+              lastSttLatency = Math.round(sttLatency);
+              console.log('[TIMING] 📝 STT latency: ' + lastSttLatency + 'ms (speech end → transcript received)');
             }
             console.log('[WS] Transcript:', data.text);
             addTranscript('user', data.text);
+          } else if (data.type === 'pipeline_metadata') {
+            // Store pipeline metadata from backend
+            pipelineMetadata = data;
+            metadataReceivedAt = performance.now();
+            console.log('[TIMING] 📋 Received pipeline metadata from backend');
           } else if (data.type === 'response') {
             console.log('[WS] Response:', data.text);
             addTranscript('assistant', data.text);
@@ -253,7 +263,7 @@ function startAudioCapture() {
   audioWorklet = { source, processor };
 }
 
-function playAudio(arrayBuffer) {
+function playAudio(arrayBuffer, shouldMeasure = false) {
   // Convert Int16 PCM to Float32 for Web Audio API
   const int16Array = new Int16Array(arrayBuffer);
   const float32Array = new Float32Array(int16Array.length);
@@ -270,6 +280,47 @@ function playAudio(arrayBuffer) {
   const now = audioContext.currentTime;
   const startTime = Math.max(now, nextScheduledTime);
 
+  // 🔥 MEASURE FIRST AUDIO PLAYBACK ONLY
+  if (shouldMeasure && userSpeechEndTime && pipelineMetadata) {
+    // Calculate when audio will actually play
+    const timeUntilPlayback = (startTime - now) * 1000; // Convert to ms
+    const actualPlayTime = performance.now() + timeUntilPlayback;
+
+    // From VAD firing to audio playing
+    const measuredLatency = Math.round(actualPlayTime - userSpeechEndTime);
+
+    // VAD delay constant (240ms)
+    const VAD_DELAY = 240;
+
+    // True end-to-end: add VAD delay
+    const trueEndToEnd = measuredLatency + VAD_DELAY;
+
+    // Component durations from backend
+    const durations = pipelineMetadata.durations;
+
+    // Display clean breakdown
+    console.log('[TIMING] ═══════════════════════════════════════════');
+    console.log('[TIMING] 🎯 YOU HEAR AI RESPONSE: ' + trueEndToEnd + 'ms after you stopped speaking');
+    console.log('[TIMING] ═══════════════════════════════════════════');
+    console.log('[TIMING] ');
+    console.log('[TIMING] 📊 Breakdown:');
+    console.log('[TIMING]   • VAD Delay: ' + VAD_DELAY + 'ms (constant)');
+    if (durations.stt) {
+      console.log('[TIMING]   • STT: ' + durations.stt + 'ms');
+    }
+    console.log('[TIMING]   • LLM TTFT: ' + durations.llmTTFT + 'ms');
+    console.log('[TIMING]   • TTS TTFA: ' + durations.ttsTTFA + 'ms');
+    console.log('[TIMING]   • Backend Buffering: ' + durations.backendBuffering + 'ms');
+    console.log('[TIMING]   • Network + Scheduling: ' + (measuredLatency - durations.backendTotal) + 'ms');
+    console.log('[TIMING] ');
+    console.log('[TIMING]   = TOTAL: ' + trueEndToEnd + 'ms');
+    console.log('[TIMING] ═══════════════════════════════════════════');
+
+    // Mark this turn as measured
+    firstAudioPlayTime = actualPlayTime;
+    waitingForNewTurn = false;
+  }
+
   // Create and schedule source
   const source = audioContext.createBufferSource();
   source.buffer = audioBuffer;
@@ -281,8 +332,6 @@ function playAudio(arrayBuffer) {
 
   // Update next scheduled time for gapless playback
   nextScheduledTime = startTime + audioBuffer.duration;
-
-  console.log('[Audio] Scheduled at ' + startTime.toFixed(3) + 's, duration ' + audioBuffer.duration.toFixed(3) + 's');
 
   // Track playing state
   if (!isPlaying) {
@@ -299,7 +348,6 @@ function playAudio(arrayBuffer) {
     // Check if more audio coming or truly done
     if (audioContext.currentTime >= nextScheduledTime - 0.01) {
       isPlaying = false;
-      console.log('[Audio] Playback complete');
     }
   };
 }
