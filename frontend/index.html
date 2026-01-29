@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Relay - Voice AI</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="container">
+    <h1>Relay</h1>
+    <div class="subtitle">Sub-500ms Voice AI Agent</div>
+    <button id="call-button">Start Call</button>
+    <div id="status">Ready</div>
+    <div class="transcripts" id="transcripts" style="display:none;"></div>
+    <div class="metrics" id="metrics"></div>
+  </div>
+
+  <!-- Load VAD dependencies from CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/ort.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.30/dist/bundle.min.js"></script>
+
+  <script src="app.js"></script>
+</body>
+</html>

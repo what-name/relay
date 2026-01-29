@@ -1,0 +1,5 @@
+# Copy this file to .dev.vars and fill in your actual API keys
+# DO NOT commit .dev.vars to git!
+
+GROQ_API_KEY=your_groq_api_key_here
+CARTESIA_API_KEY=your_cartesia_api_key_here

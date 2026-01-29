@@ -1,0 +1,32 @@
+# Secrets (NEVER COMMIT!)
+.dev.vars
+.env
+.env.local
+
+# Cloudflare
+.wrangler/
+wrangler.toml.bak
+
+# Dependencies
+node_modules/
+package-lock.json
+yarn.lock
+
+# Build outputs
+dist/
+.cache/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
