@@ -19,25 +19,15 @@ let activeAudioSources = []; // Track all scheduled audio sources for cancellati
 
 // Timing tracking for end-to-end latency
 let userSpeechEndTime = null; // When user stopped speaking
-let firstAudioPlayTime = null; // When first audio actually plays
-let waitingForNewTurn = false; // Flag to ignore old audio chunks
-
-// Component latency storage for telemetry
-let lastSttLatency = null;
-let lastAudioReceivedLatency = null;
-
-// Pipeline metadata from backend
-let pipelineMetadata = null;
-let metadataReceivedAt = null;
+let hasMeasuredThisTurn = false; // Track if we've measured this speech turn
 
 // Handle user speech start (interrupt)
 function handleUserSpeechStart() {
   if (!ws || !isConnected) return;
 
-  // Reset timing markers - we're interrupting, don't measure this
+  // Reset timing markers - we're interrupting, don't measure old audio
   userSpeechEndTime = null;
-  firstAudioPlayTime = null;
-  waitingForNewTurn = false;
+  hasMeasuredThisTurn = false;
 
   // Send interrupt message to server
   ws.send(JSON.stringify({ type: 'interrupt' }));
@@ -126,19 +116,12 @@ async function startCall() {
           handleUserSpeechStart();
         },
         onSpeechEnd: (audio) => {
-          userSpeechEndTime = performance.now();
-          waitingForNewTurn = true; // Flag that we're waiting for new audio
-          firstAudioPlayTime = null; // Reset for new measurement
-          // Reset component latencies
-          lastSttLatency = null;
-          lastAudioReceivedLatency = null;
-          pipelineMetadata = null;
-          metadataReceivedAt = null;
-          console.log('[VAD] 🛑 User stopped speaking at ' + userSpeechEndTime.toFixed(0) + 'ms (performance.now())');
-          console.log('[TIMING] ⏱️ === NEW TURN - Measuring latency ===');
+          userSpeechEndTime = Date.now();
+          hasMeasuredThisTurn = false; // Reset measurement flag for this new turn
+          console.log('[VAD] User stopped speaking at ' + userSpeechEndTime);
         },
-        positiveSpeechThreshold: 0.7,
-        minSpeechFrames: 3,
+        positiveSpeechThreshold: 0.85,  // Increased from 0.7 to reduce false positives
+        minSpeechFrames: 5,              // Increased from 3 to require longer speech
         redemptionFrames: 8,
         // CDN paths for ONNX runtime and VAD assets
         onnxWASMBasePath: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/',
@@ -172,29 +155,15 @@ async function startCall() {
     ws.onmessage = async (event) => {
       if (event.data instanceof ArrayBuffer) {
         // Audio from TTS
-
-        // ONLY measure the FIRST audio chunk, ignore all others
-        const shouldMeasure = (userSpeechEndTime && waitingForNewTurn && !firstAudioPlayTime && pipelineMetadata);
-        playAudio(event.data, shouldMeasure);
+        playAudio(event.data);
       } else {
         // Control message (transcript, error, etc.)
         try {
           const data = JSON.parse(event.data);
 
           if (data.type === 'transcript') {
-            const transcriptTime = performance.now();
-            if (userSpeechEndTime && waitingForNewTurn) {
-              const sttLatency = transcriptTime - userSpeechEndTime;
-              lastSttLatency = Math.round(sttLatency);
-              console.log('[TIMING] 📝 STT latency: ' + lastSttLatency + 'ms (speech end → transcript received)');
-            }
             console.log('[WS] Transcript:', data.text);
             addTranscript('user', data.text);
-          } else if (data.type === 'pipeline_metadata') {
-            // Store pipeline metadata from backend
-            pipelineMetadata = data;
-            metadataReceivedAt = performance.now();
-            console.log('[TIMING] 📋 Received pipeline metadata from backend');
           } else if (data.type === 'response') {
             console.log('[WS] Response:', data.text);
             addTranscript('assistant', data.text);
@@ -263,7 +232,7 @@ function startAudioCapture() {
   audioWorklet = { source, processor };
 }
 
-function playAudio(arrayBuffer, shouldMeasure = false) {
+function playAudio(arrayBuffer) {
   // Convert Int16 PCM to Float32 for Web Audio API
   const int16Array = new Int16Array(arrayBuffer);
   const float32Array = new Float32Array(int16Array.length);
@@ -276,56 +245,26 @@ function playAudio(arrayBuffer, shouldMeasure = false) {
   const audioBuffer = audioContext.createBuffer(1, float32Array.length, 24000);
   audioBuffer.getChannelData(0).set(float32Array);
 
+  // 🎯 MEASURE END-TO-END LATENCY (first chunk of each turn)
+  if (!hasMeasuredThisTurn && userSpeechEndTime) {
+    const audioArrived = Date.now();
+    const VAD_DELAY = 256; // VAD detects silence 256ms after you actually stopped
+    const endToEndLatency = audioArrived - userSpeechEndTime + VAD_DELAY;
+
+    console.log(`[TIMING] 🎯 END-TO-END: ${endToEndLatency}ms (you stopped talking → audio arrived)`);
+
+    hasMeasuredThisTurn = true;
+  }
+
   // Calculate precise start time for gapless playback
   const now = audioContext.currentTime;
   const startTime = Math.max(now, nextScheduledTime);
-
-  // 🔥 MEASURE FIRST AUDIO PLAYBACK ONLY
-  if (shouldMeasure && userSpeechEndTime && pipelineMetadata) {
-    // Calculate when audio will actually play
-    const timeUntilPlayback = (startTime - now) * 1000; // Convert to ms
-    const actualPlayTime = performance.now() + timeUntilPlayback;
-
-    // From VAD firing to audio playing
-    const measuredLatency = Math.round(actualPlayTime - userSpeechEndTime);
-
-    // VAD delay constant (240ms)
-    const VAD_DELAY = 240;
-
-    // True end-to-end: add VAD delay
-    const trueEndToEnd = measuredLatency + VAD_DELAY;
-
-    // Component durations from backend
-    const durations = pipelineMetadata.durations;
-
-    // Display clean breakdown
-    console.log('[TIMING] ═══════════════════════════════════════════');
-    console.log('[TIMING] 🎯 YOU HEAR AI RESPONSE: ' + trueEndToEnd + 'ms after you stopped speaking');
-    console.log('[TIMING] ═══════════════════════════════════════════');
-    console.log('[TIMING] ');
-    console.log('[TIMING] 📊 Breakdown:');
-    console.log('[TIMING]   • VAD Delay: ' + VAD_DELAY + 'ms (constant)');
-    if (durations.stt) {
-      console.log('[TIMING]   • STT: ' + durations.stt + 'ms');
-    }
-    console.log('[TIMING]   • LLM TTFT: ' + durations.llmTTFT + 'ms');
-    console.log('[TIMING]   • TTS TTFA: ' + durations.ttsTTFA + 'ms');
-    console.log('[TIMING]   • Backend Buffering: ' + durations.backendBuffering + 'ms');
-    console.log('[TIMING]   • Network + Scheduling: ' + (measuredLatency - durations.backendTotal) + 'ms');
-    console.log('[TIMING] ');
-    console.log('[TIMING]   = TOTAL: ' + trueEndToEnd + 'ms');
-    console.log('[TIMING] ═══════════════════════════════════════════');
-
-    // Mark this turn as measured
-    firstAudioPlayTime = actualPlayTime;
-    waitingForNewTurn = false;
-  }
 
   // Create and schedule source
   const source = audioContext.createBufferSource();
   source.buffer = audioBuffer;
   source.connect(audioContext.destination);
-  source.start(startTime); // Precise scheduling!
+  source.start(startTime);
 
   // Track this source for potential cancellation
   activeAudioSources.push(source);

@@ -26,13 +26,12 @@ export class VoiceSession extends DurableObject {
     this.ttsBuffer = new Uint8Array(0);
     this.ttsChunkCount = 0;
 
-    // Timing measurements - old system (for logging)
-    this.turnStartTime = null;
-    this.ttfaTime = null;
+    // Turn counter for context_id
+    this.turnCounter = 0;
 
-    // Pipeline timing tracking (new comprehensive system)
-    this.pipelineTimings = null;
-    this.sttDuration = null;
+    // Timing variables for isolated measurements
+    this.firstTtsRequestTime = null;
+    this.firstAudioFromTtsTime = null;
 
     // Conversation state
     this.conversationHistory = [
@@ -89,12 +88,17 @@ export class VoiceSession extends DurableObject {
         const data = JSON.parse(event.data);
 
         if (data.type === "transcript" && data.is_final) {
+          // Filter empty transcripts (echo/noise false positives)
+          if (!data.text || data.text.trim().length === 0) {
+            this.log.info('STT sent empty transcript, ignoring');
+            return;
+          }
+
           this.log.info('STT transcript', { text: data.text });
 
-          // Store STT duration from Cartesia metadata
+          // Log STT audio duration (how long the user's audio was)
           if (data.duration) {
-            this.sttDuration = Math.round(data.duration * 1000);
-            this.log.timing('🎤 STT duration', this.sttDuration);
+            this.log.timing('STT audio duration', Math.round(data.duration * 1000));
           }
 
           // Send transcript to client UI
@@ -153,11 +157,11 @@ export class VoiceSession extends DurableObject {
             return;
           }
 
-          // Track Time To First Audio (backend received first TTS chunk)
-          if (!this.ttfaTime && this.turnStartTime) {
-            this.ttfaTime = Date.now() - this.turnStartTime;
-            this.pipelineTimings.ttsFirstAudioAt = Date.now();
-            this.log.timing('🔊 TTFA (TTS First Audio from Cartesia)', this.ttfaTime);
+          // Measure TTS TTFA (first text sent to TTS → first audio received)
+          if (!this.firstAudioFromTtsTime && this.firstTtsRequestTime) {
+            this.firstAudioFromTtsTime = Date.now();
+            const ttsTTFA = this.firstAudioFromTtsTime - this.firstTtsRequestTime;
+            this.log.metric('TTS TTFA (first text → first audio)', ttsTTFA);
           }
 
           // Decode Base64 audio to binary
@@ -184,45 +188,21 @@ export class VoiceSession extends DurableObject {
             this.ttsBuffer = this.ttsBuffer.slice(targetSize);
 
             if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
-              const sendTime = Date.now();
-
-              // Send pipeline metadata BEFORE first audio chunk
-              if (this.ttsChunkCount === 0 && this.pipelineTimings) {
-                this.pipelineTimings.firstAudioSentAt = sendTime;
-
-                // Calculate durations
-                const durations = {
-                  stt: this.pipelineTimings.sttDuration,
-                  llmTTFT: this.pipelineTimings.llmFirstTokenAt - this.pipelineTimings.transcriptReceivedAt,
-                  llmTotal: this.pipelineTimings.llmCompleteAt - this.pipelineTimings.transcriptReceivedAt,
-                  ttsTTFA: this.pipelineTimings.ttsFirstAudioAt - this.pipelineTimings.llmFirstTokenAt,
-                  backendBuffering: sendTime - this.pipelineTimings.ttsFirstAudioAt,
-                  backendTotal: sendTime - this.pipelineTimings.transcriptReceivedAt
-                };
-
-                // Send metadata message with timing data
-                this.clientWs.send(JSON.stringify({
-                  type: 'pipeline_metadata',
-                  durations: durations,
-                  timestamps: {
-                    transcriptReceivedAt: this.pipelineTimings.transcriptReceivedAt,
-                    firstAudioSentAt: sendTime
-                  }
-                }));
-
-                this.log.info('Sent pipeline metadata to client', durations);
+              // Measure backend buffering delay (first chunk only)
+              if (this.ttsChunkCount === 0 && this.firstAudioFromTtsTime) {
+                const bufferingDelay = Date.now() - this.firstAudioFromTtsTime;
+                this.log.metric('Backend buffering (150ms accumulation)', bufferingDelay);
               }
 
-              // Now send the audio chunk
+              // Send audio chunk to client
               this.clientWs.send(chunk.buffer);
 
-              if (this.ttsChunkCount === 0 && this.turnStartTime) {
-                const timeToFirstChunkSent = sendTime - this.turnStartTime;
+              if (this.ttsChunkCount === 0) {
                 const audioDurationMs = Math.round(chunk.length / 2 / 24000 * 1000);
-                this.log.info(`🔊 Sent FIRST buffered chunk to client: ${chunk.length} bytes (${audioDurationMs}ms audio) - ${timeToFirstChunkSent}ms from transcript`);
+                this.log.info(`Sent FIRST buffered chunk to client: ${chunk.length} bytes (${audioDurationMs}ms audio)`);
               } else {
                 const audioDurationMs = Math.round(chunk.length / 2 / 24000 * 1000);
-                this.log.info(`🔊 Sent buffered chunk ${this.ttsChunkCount}: ${chunk.length} bytes (${audioDurationMs}ms)`);
+                this.log.info(`Sent buffered chunk ${this.ttsChunkCount}: ${chunk.length} bytes (${audioDurationMs}ms)`);
               }
             }
 
@@ -299,22 +279,11 @@ export class VoiceSession extends DurableObject {
       return;
     }
 
-    const startTime = Date.now();
-    this.turnStartTime = startTime;
-    this.ttfaTime = null;
-    this.log.info(`⏱️ Backend received transcript: "${text}"`);
-    this.log.info(`⏱️ Starting pipeline at ${new Date().toISOString()}`);
+    this.log.info(`Backend received transcript: "${text}"`);
 
-    // Initialize pipeline timing tracking for this turn
-    this.pipelineTimings = {
-      transcriptReceivedAt: startTime,
-      sttDuration: this.sttDuration || null,
-      llmStartAt: null,
-      llmFirstTokenAt: null,
-      llmCompleteAt: null,
-      ttsFirstAudioAt: null,
-      firstAudioSentAt: null
-    };
+    // Reset timing variables for this turn
+    this.firstTtsRequestTime = null;
+    this.firstAudioFromTtsTime = null;
 
     // Reset TTS buffer state for new turn
     this.ttsBuffer = new Uint8Array(0);
@@ -329,8 +298,8 @@ export class VoiceSession extends DurableObject {
       // Create AbortController for canceling Groq request
       this.groqAbortController = new AbortController();
 
-      // Track LLM start time
-      this.pipelineTimings.llmStartAt = Date.now();
+      // Track when Groq request starts
+      const groqRequestStart = Date.now();
 
       // Stream LLM response from Groq
       const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -354,16 +323,16 @@ export class VoiceSession extends DurableObject {
         return;
       }
 
-      const groqResponseTime = Date.now();
-      this.log.timing('⚡ Groq response started', groqResponseTime - startTime);
-
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let assistantMessage = "";
-      this.currentContextId = `turn_${Date.now()}`;
+
+      // Increment turn counter and create context_id
+      this.turnCounter++;
+      this.currentContextId = `turn${this.turnCounter}_${Date.now()}`;
+
       let buffer = "";  // Buffer for incomplete SSE lines
       let firstTokenTime = null;
-      let ttfaTime = null;
       let tokenCount = 0;
 
       while (true) {
@@ -392,13 +361,19 @@ export class VoiceSession extends DurableObject {
               if (content) {
                 tokenCount++;
 
+                // Measure Groq TTFT (first token received)
                 if (!firstTokenTime) {
                   firstTokenTime = Date.now();
-                  this.pipelineTimings.llmFirstTokenAt = firstTokenTime;
-                  this.log.metric('TTFT (Time To First Token)', firstTokenTime - startTime);
+                  const ttft = firstTokenTime - groqRequestStart;
+                  this.log.metric('LLM TTFT (Groq first token)', ttft);
                 }
 
                 assistantMessage += content;
+
+                // Mark when we send first text to TTS
+                if (!this.firstTtsRequestTime) {
+                  this.firstTtsRequestTime = Date.now();
+                }
 
                 // Stream to TTS immediately with full config
                 if (this.cartesiaTtsWs && this.cartesiaTtsWs.readyState === WebSocket.READY_STATE_OPEN) {
@@ -454,20 +429,10 @@ export class VoiceSession extends DurableObject {
       }
 
       const completionTime = Date.now();
-      this.pipelineTimings.llmCompleteAt = completionTime;
-      const totalTime = completionTime - startTime;
+      const totalTime = completionTime - groqRequestStart;
       const tokensPerSecond = Math.round(tokenCount / (totalTime / 1000));
 
-      this.log.info(`✅ LLM stream complete: ${totalTime}ms (${tokenCount} tokens, ${tokensPerSecond} tok/s)`);
-      this.log.info('📊 Backend pipeline summary:');
-      this.log.info(`  - Groq response start: ${groqResponseTime - startTime}ms`);
-      if (firstTokenTime) {
-        this.log.info(`  - TTFT (First Token): ${firstTokenTime - startTime}ms`);
-      }
-      if (this.ttfaTime) {
-        this.log.info(`  - TTFA (First Audio from TTS): ${this.ttfaTime}ms`);
-      }
-      this.log.info(`  - Total backend time: ${totalTime}ms`);
+      this.log.info(`LLM stream complete: ${totalTime}ms (${tokenCount} tokens, ${tokensPerSecond} tok/s)`);
 
       // Save assistant response to history
       this.conversationHistory.push({ role: "assistant", content: assistantMessage });
