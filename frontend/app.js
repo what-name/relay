@@ -10,9 +10,9 @@ let mediaStream = null;
 let audioWorklet = null;
 let isConnected = false;
 let vadInstance = null;
+let keepaliveInterval = null;
 
 // Audio playback state
-let audioQueue = [];
 let isPlaying = false;
 let nextScheduledTime = 0;
 let activeAudioSources = []; // Track all scheduled audio sources for cancellation
@@ -21,20 +21,30 @@ let activeAudioSources = []; // Track all scheduled audio sources for cancellati
 let userSpeechEndTime = null; // When user stopped speaking
 let hasMeasuredThisTurn = false; // Track if we've measured this speech turn
 
-// Handle user speech start (interrupt)
+// Speculative buffer + gate (frontend gate pattern)
+let speculativeBuffer = [];  // Holds audio until gate opens
+let gateOpen = false;         // false = user speaking (buffer), true = play
+let firstAudioReceivedTime = null; // When first audio chunk arrived (buffered or played)
+
+// Handle user speech start (interrupt) — close gate, clear buffer
 function handleUserSpeechStart() {
   if (!ws || !isConnected) return;
 
-  // Reset timing markers - we're interrupting, don't measure old audio
+  // Close the gate — buffer incoming audio, don't play
+  gateOpen = false;
+  speculativeBuffer = [];
+
+  // Reset timing
   userSpeechEndTime = null;
   hasMeasuredThisTurn = false;
+  firstAudioReceivedTime = null;
 
-  // Send interrupt message to server
-  ws.send(JSON.stringify({ type: 'interrupt' }));
-  console.log('[Interrupt] Sent interrupt message to server');
-
-  // Stop all currently playing/scheduled audio
+  // Stop currently playing audio
   stopAllAudio();
+
+  // Tell server to cancel current pipeline
+  ws.send(JSON.stringify({ type: 'interrupt' }));
+  console.log('[Interrupt] Sent interrupt, gate closed');
 }
 
 // Stop all audio playback immediately
@@ -117,12 +127,23 @@ async function startCall() {
         },
         onSpeechEnd: (audio) => {
           userSpeechEndTime = Date.now();
-          hasMeasuredThisTurn = false; // Reset measurement flag for this new turn
-          console.log('[VAD] User stopped speaking at ' + userSpeechEndTime);
+          hasMeasuredThisTurn = false;
+
+          // Open the gate — play buffered audio immediately
+          gateOpen = true;
+          const bufferedCount = speculativeBuffer.length;
+          speculativeBuffer.forEach(chunk => playAudio(chunk));
+          speculativeBuffer = [];
+
+          // Tell server the user is done (for STT finalize + history commit)
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'speech_end' }));
+          }
+          console.log('[VAD] Speech ended, gate opened, flushed ' + bufferedCount + ' buffered chunks');
         },
-        positiveSpeechThreshold: 0.85,  // Increased from 0.7 to reduce false positives
-        minSpeechFrames: 5,              // Increased from 3 to require longer speech
-        redemptionFrames: 8,
+        positiveSpeechThreshold: 0.45,   // Lower = catches quieter/shorter speech like "yeah"
+        minSpeechFrames: 2,              // 2 frames (~64ms) minimum to trigger
+        redemptionFrames: 5,             // 5 × 32ms = 160ms silence before speech_end
         // CDN paths for ONNX runtime and VAD assets
         onnxWASMBasePath: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/',
         baseAssetPath: 'https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.30/dist/'
@@ -150,18 +171,40 @@ async function startCall() {
 
       // Start sending audio
       startAudioCapture();
+
+      // Keep Durable Object alive — ping every 25s to prevent 30s idle timeout
+      keepaliveInterval = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        }
+      }, 25000);
     };
 
     ws.onmessage = async (event) => {
       if (event.data instanceof ArrayBuffer) {
-        // Audio from TTS
-        playAudio(event.data);
+        // Track when first audio chunk arrives (for latency measurement)
+        if (!firstAudioReceivedTime) {
+          firstAudioReceivedTime = Date.now();
+        }
+        // Audio from TTS — gate controls whether to play or buffer
+        if (gateOpen) {
+          playAudio(event.data);
+        } else {
+          speculativeBuffer.push(event.data);
+        }
       } else {
-        // Control message (transcript, error, etc.)
         try {
           const data = JSON.parse(event.data);
 
-          if (data.type === 'transcript') {
+          if (data.type === 'new_turn') {
+            // Backend started new speculative pipeline — clear stale buffer
+            speculativeBuffer = [];
+            firstAudioReceivedTime = null; // Reset so timing measures the new pipeline
+            if (gateOpen) {
+              stopAllAudio(); // Stop stale audio that was already flushed from buffer
+            }
+            console.log('[WS] New turn - cleared speculative buffer' + (gateOpen ? ' + stopped audio' : ''));
+          } else if (data.type === 'transcript') {
             console.log('[WS] Transcript:', data.text);
             addTranscript('user', data.text);
           } else if (data.type === 'response') {
@@ -246,12 +289,19 @@ function playAudio(arrayBuffer) {
   audioBuffer.getChannelData(0).set(float32Array);
 
   // 🎯 MEASURE END-TO-END LATENCY (first chunk of each turn)
-  if (!hasMeasuredThisTurn && userSpeechEndTime) {
-    const audioArrived = Date.now();
-    const VAD_DELAY = 256; // VAD detects silence 256ms after you actually stopped
-    const endToEndLatency = audioArrived - userSpeechEndTime + VAD_DELAY;
+  // userSpeechEndTime = when VAD fired speech_end (user actually stopped ~256ms before that)
+  // firstAudioReceivedTime = when first audio bytes arrived at client from server
+  if (!hasMeasuredThisTurn && userSpeechEndTime && firstAudioReceivedTime) {
+    const gateOpenToAudio = Math.max(0, firstAudioReceivedTime - userSpeechEndTime);
 
-    console.log(`[TIMING] 🎯 END-TO-END: ${endToEndLatency}ms (you stopped talking → audio arrived)`);
+    if (firstAudioReceivedTime < userSpeechEndTime) {
+      // Audio arrived while user was still speaking — pre-buffered
+      const preBufferedBy = userSpeechEndTime - firstAudioReceivedTime;
+      console.log(`[TIMING] 🎯 Audio was pre-buffered ${preBufferedBy}ms before gate opened. Instant playback.`);
+    } else {
+      // Audio arrived after gate opened — user waited this long after speech_end
+      console.log(`[TIMING] 🎯 Gate opened → first audio arrived: ${gateOpenToAudio}ms`);
+    }
 
     hasMeasuredThisTurn = true;
   }
@@ -292,6 +342,11 @@ function playAudio(arrayBuffer) {
 }
 
 async function endCall() {
+  if (keepaliveInterval) {
+    clearInterval(keepaliveInterval);
+    keepaliveInterval = null;
+  }
+
   if (ws) {
     ws.close();
     ws = null;
@@ -320,7 +375,8 @@ async function endCall() {
   }
 
   stopAllAudio();
-  audioQueue = [];
+  speculativeBuffer = [];
+  gateOpen = false;
   isPlaying = false;
   nextScheduledTime = 0;
   isConnected = false;

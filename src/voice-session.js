@@ -33,6 +33,16 @@ export class VoiceSession extends DurableObject {
     this.firstTtsRequestTime = null;
     this.firstAudioFromTtsTime = null;
 
+    // Speculative pipeline tracking
+    this.pendingTranscript = "";
+    this.pipelineRunning = false;
+    this.pipelineText = "";
+
+    // History commit tracking (two-event system)
+    this.speechEndReceived = false;
+    this.lastCompletedResponse = null;
+    this.turnComplete = false;  // Prevents late STT is_final from triggering spurious pipelines
+
     // Conversation state
     this.conversationHistory = [
       { role: "system", content: "You are a helpful, concise AI assistant. Keep responses brief and conversational. You are talking to the user through an audio call, your harness translates their voice to you, and your responses back to speech." }
@@ -109,7 +119,20 @@ export class VoiceSession extends DurableObject {
             }));
           }
 
-          this.handleTranscript(data.text);
+          // Skip stale is_final events
+          if (this.turnComplete) {
+            this.log.info('Ignoring late is_final after turn committed');
+            return;
+          }
+          if (this.lastInterruptTime && Date.now() - this.lastInterruptTime < 300) {
+            this.log.info('Ignoring is_final too close to interrupt (stale STT buffer)');
+            return;
+          }
+
+          this.pendingTranscript = this.pendingTranscript
+            ? this.pendingTranscript + " " + data.text
+            : data.text;
+          this.startSpeculativePipeline(this.pendingTranscript);
         } else if (data.type === "error") {
           this.log.error('STT error', data);
 
@@ -199,6 +222,10 @@ export class VoiceSession extends DurableObject {
 
               if (this.ttsChunkCount === 0) {
                 const audioDurationMs = Math.round(chunk.length / 2 / 24000 * 1000);
+                if (this.pipelineStartTime) {
+                  const fullPipelineLatency = Date.now() - this.pipelineStartTime;
+                  this.log.metric('⏱️ FULL PIPELINE (start → first audio to client)', fullPipelineLatency);
+                }
                 this.log.info(`Sent FIRST buffered chunk to client: ${chunk.length} bytes (${audioDurationMs}ms audio)`);
               } else {
                 const audioDurationMs = Math.round(chunk.length / 2 / 24000 * 1000);
@@ -210,6 +237,12 @@ export class VoiceSession extends DurableObject {
           }
 
         } else if (data.type === "done" && data.done) {
+          // Check context_id — stale done events must not destroy current buffer
+          if (data.context_id !== this.currentContextId) {
+            this.log.info('TTS done for old context, ignoring', { contextId: data.context_id });
+            return;
+          }
+
           this.log.info('TTS 🎬 Generation complete');
 
           // Flush remaining buffer
@@ -251,21 +284,76 @@ export class VoiceSession extends DurableObject {
       // Control message (e.g., interrupt)
       try {
         const data = JSON.parse(message);
-        if (data.type === "interrupt") {
-          this.log.info('Interrupt received - canceling');
+        if (data.type === "ping") {
+          this.log.info('Keepalive received');
+        } else if (data.type === "interrupt") {
+          this.log.info('Interrupt received - full cleanup');
 
-          // Cancel Groq fetch
+          // 1. Abort Groq
           if (this.groqAbortController) {
             this.groqAbortController.abort();
             this.groqAbortController = null;
           }
 
-          // Cancel Cartesia TTS
-          if (this.cartesiaTtsWs && this.currentContextId) {
+          // 2. Cancel TTS context
+          if (this.cartesiaTtsWs && this.cartesiaTtsWs.readyState === WebSocket.READY_STATE_OPEN && this.currentContextId) {
             this.cartesiaTtsWs.send(JSON.stringify({
               context_id: this.currentContextId,
               cancel: true
             }));
+          }
+
+          // 3-10. Full state reset
+          this.currentContextId = null;
+          this.ttsBuffer = new Uint8Array(0);
+          this.ttsChunkCount = 0;
+          this.pendingTranscript = "";
+          this.pipelineRunning = false;
+          this.pipelineText = "";
+          this.speechEndReceived = false;
+          this.lastCompletedResponse = null;
+          this.turnComplete = false;
+          this.lastInterruptTime = Date.now();
+
+        } else if (data.type === "speech_end") {
+          this.log.info('Speech end received');
+
+          // Flush STT
+          if (this.cartesiaSttWs && this.cartesiaSttWs.readyState === WebSocket.READY_STATE_OPEN) {
+            this.cartesiaSttWs.send("finalize");
+          }
+
+          this.speechEndReceived = true;
+
+          // Commit history if pipeline already completed with matching text
+          if (this.lastCompletedResponse) {
+            if (this.lastCompletedResponse.text === this.pendingTranscript) {
+              this.conversationHistory.push(
+                { role: "user", content: this.lastCompletedResponse.text },
+                { role: "assistant", content: this.lastCompletedResponse.assistantMessage }
+              );
+              this.log.info('History committed (speech_end after pipeline complete)');
+              this.lastCompletedResponse = null;
+              this.turnComplete = true;
+              this.pendingTranscript = "";
+              this.speechEndReceived = false;
+              return; // Turn is done, skip restart checks
+            } else {
+              this.log.info('Pipeline completed with stale text, discarding', {
+                pipelineText: this.lastCompletedResponse.text,
+                pendingTranscript: this.pendingTranscript
+              });
+            }
+            this.lastCompletedResponse = null;
+          }
+
+          // Check if pipeline needs restart with correct text
+          if (this.pipelineRunning && this.pipelineText !== this.pendingTranscript) {
+            this.log.info('Pipeline text stale, restarting with full text');
+            this.startSpeculativePipeline(this.pendingTranscript);
+          } else if (!this.pipelineRunning && this.pendingTranscript) {
+            this.log.info('No pipeline running, starting with pending text');
+            this.startSpeculativePipeline(this.pendingTranscript);
           }
         }
       } catch (error) {
@@ -274,34 +362,65 @@ export class VoiceSession extends DurableObject {
     }
   }
 
-  async handleTranscript(text) {
-    if (!text || text.trim().length === 0) {
-      return;
+  startSpeculativePipeline(text) {
+    // Always cancel previous pipeline — never let stale TTS burn credits
+    // Abort previous pipeline
+    if (this.groqAbortController) {
+      this.groqAbortController.abort();
+      this.groqAbortController = null;
     }
 
-    this.log.info(`Backend received transcript: "${text}"`);
+    // Cancel previous TTS context
+    if (this.cartesiaTtsWs && this.cartesiaTtsWs.readyState === WebSocket.READY_STATE_OPEN && this.currentContextId) {
+      this.log.info('TTS cancel sent', { cancelledContext: this.currentContextId, newText: text.substring(0, 50) });
+      this.cartesiaTtsWs.send(JSON.stringify({
+        context_id: this.currentContextId,
+        cancel: true
+      }));
+    }
 
-    // Reset timing variables for this turn
-    this.firstTtsRequestTime = null;
-    this.firstAudioFromTtsTime = null;
+    // Invalidate current context immediately
+    this.currentContextId = null;
 
-    // Reset TTS buffer state for new turn
+    // Reset TTS buffer
     this.ttsBuffer = new Uint8Array(0);
     this.ttsChunkCount = 0;
 
-    // Add user message to conversation history
-    this.conversationHistory.push({ role: "user", content: text });
+    // Reset timing
+    this.firstTtsRequestTime = null;
+    this.firstAudioFromTtsTime = null;
 
-    this.log.info('LLM sending to Groq', { text });
+    // Create new context
+    this.turnCounter++;
+    const newCtxId = "turn" + this.turnCounter + "_" + Date.now();
+    this.currentContextId = newCtxId;
+
+    // Notify client to clear stale speculative buffer
+    if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
+      this.clientWs.send(JSON.stringify({ type: 'new_turn' }));
+    }
+
+    this.pipelineText = text;
+    this.pipelineRunning = true;
+    this.pipelineStartTime = Date.now(); // Track full pipeline latency
+    this.runPipeline(text, newCtxId);
+  }
+
+  async runPipeline(text, pipelineContextId) {
+    if (!text || text.trim().length === 0) {
+      this.pipelineRunning = false;
+      return;
+    }
+
+    this.log.info(`Pipeline started: "${text}" [${pipelineContextId}]`);
+
+    // Build messages WITHOUT mutating conversationHistory (speculative)
+    const messages = [...this.conversationHistory, { role: "user", content: text }];
 
     try {
-      // Create AbortController for canceling Groq request
       this.groqAbortController = new AbortController();
-
-      // Track when Groq request starts
       const groqRequestStart = Date.now();
 
-      // Stream LLM response from Groq
       const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
         method: "POST",
         headers: {
@@ -310,7 +429,7 @@ export class VoiceSession extends DurableObject {
         },
         body: JSON.stringify({
           model: "llama-3.3-70b-versatile",
-          messages: this.conversationHistory,
+          messages,
           stream: true,
           max_tokens: 150,
           temperature: 0.7
@@ -320,31 +439,42 @@ export class VoiceSession extends DurableObject {
 
       if (!response.ok) {
         this.log.error('LLM error', { status: response.status, statusText: response.statusText });
+        this.pipelineRunning = false;
         return;
       }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let assistantMessage = "";
-
-      // Increment turn counter and create context_id
-      this.turnCounter++;
-      this.currentContextId = `turn${this.turnCounter}_${Date.now()}`;
-
-      let buffer = "";  // Buffer for incomplete SSE lines
+      let buffer = "";
       let firstTokenTime = null;
       let tokenCount = 0;
+
+      // Manual TTS buffering: accumulate first sentence, then stream tokens
+      let firstSentenceSent = false;
+      let ttsTextBuffer = "";
+
+      const ttsVoiceConfig = {
+        model_id: "sonic-3",
+        voice: { mode: "id", id: "63927f41-9616-4ac2-89cf-f3afa346e0ef" },
+        generation_config: { speed: 1.1 },
+        output_format: { container: "raw", encoding: "pcm_s16le", sample_rate: 24000 },
+        language: "en",
+      };
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
 
-        // Append new data to buffer, keeping stream alive for incomplete chunks
-        buffer += decoder.decode(value, { stream: true });
+        // Guard: exit if pipeline superseded — don't touch pipelineRunning, new pipeline owns it
+        if (pipelineContextId !== this.currentContextId) {
+          this.log.info('Pipeline superseded during stream, exiting', { pipelineContextId });
+          return;
+        }
 
-        // Split by newlines, but keep last incomplete line in buffer
+        buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
-        buffer = lines.pop() || "";  // Keep incomplete line for next iteration
+        buffer = lines.pop() || "";
 
         for (const line of lines) {
           const trimmedLine = line.trim();
@@ -361,7 +491,6 @@ export class VoiceSession extends DurableObject {
               if (content) {
                 tokenCount++;
 
-                // Measure Groq TTFT (first token received)
                 if (!firstTokenTime) {
                   firstTokenTime = Date.now();
                   const ttft = firstTokenTime - groqRequestStart;
@@ -370,32 +499,46 @@ export class VoiceSession extends DurableObject {
 
                 assistantMessage += content;
 
-                // Mark when we send first text to TTS
-                if (!this.firstTtsRequestTime) {
-                  this.firstTtsRequestTime = Date.now();
-                }
+                if (!firstSentenceSent) {
+                  // Buffer tokens until first sentence boundary — gives Cartesia full context
+                  ttsTextBuffer += content;
 
-                // Stream to TTS immediately with full config
-                if (this.cartesiaTtsWs && this.cartesiaTtsWs.readyState === WebSocket.READY_STATE_OPEN) {
-                  this.cartesiaTtsWs.send(JSON.stringify({
-                    model_id: "sonic-3",
-                    transcript: content,
-                    voice: {
-                      mode: "id",
-                      id: "a0e99841-438c-4a64-b679-ae501e7d6091"
-                    },
-                    generation_config: {
-                      speed: 1.0
-                    },
-                    output_format: {
-                      container: "raw",
-                      encoding: "pcm_s16le",
-                      sample_rate: 24000
-                    },
-                    language: "en",
-                    context_id: this.currentContextId,
-                    continue: true
-                  }));
+                  const hasClauseEnd = /[.!?,;:](\s|$)/.test(ttsTextBuffer);
+                  if (hasClauseEnd || ttsTextBuffer.length > 200) {
+                    if (!this.firstTtsRequestTime) {
+                      this.firstTtsRequestTime = Date.now();
+                    }
+                    if (this.cartesiaTtsWs && this.cartesiaTtsWs.readyState === WebSocket.READY_STATE_OPEN) {
+                      this.cartesiaTtsWs.send(JSON.stringify({
+                        ...ttsVoiceConfig,
+                        transcript: ttsTextBuffer,
+                        context_id: pipelineContextId,
+                        continue: true,
+                        max_buffer_delay_ms: 0
+                      }));
+                    }
+                    const sentenceBufferingTime = Date.now() - firstTokenTime;
+                    const totalToFirstTts = Date.now() - groqRequestStart;
+                    this.log.metric('Sentence buffering (first token → first TTS send)', sentenceBufferingTime);
+                    this.log.metric('Total Groq→TTS (request → first TTS send)', totalToFirstTts);
+                    this.log.info('TTS first sentence sent', { chars: ttsTextBuffer.length, text: ttsTextBuffer.substring(0, 80) });
+                    firstSentenceSent = true;
+                    ttsTextBuffer = "";
+                  }
+                } else {
+                  // After first sentence: stream tokens directly, no Cartesia buffering
+                  if (!this.firstTtsRequestTime) {
+                    this.firstTtsRequestTime = Date.now();
+                  }
+                  if (this.cartesiaTtsWs && this.cartesiaTtsWs.readyState === WebSocket.READY_STATE_OPEN) {
+                    this.cartesiaTtsWs.send(JSON.stringify({
+                      ...ttsVoiceConfig,
+                      transcript: content,
+                      context_id: pipelineContextId,
+                      continue: true,
+                      max_buffer_delay_ms: 0
+                    }));
+                  }
                 }
               }
             } catch (e) {
@@ -405,25 +548,35 @@ export class VoiceSession extends DurableObject {
         }
       }
 
-      // Finalize TTS with full config
+      // Guard: check if still current at completion — don't touch pipelineRunning, new pipeline owns it
+      if (pipelineContextId !== this.currentContextId) {
+        this.log.info('Pipeline superseded at completion', { pipelineContextId });
+        return;
+      }
+
+      // Flush any remaining buffered text (short response that never hit sentence boundary)
+      if (ttsTextBuffer.length > 0) {
+        if (!this.firstTtsRequestTime) {
+          this.firstTtsRequestTime = Date.now();
+        }
+        if (this.cartesiaTtsWs && this.cartesiaTtsWs.readyState === WebSocket.READY_STATE_OPEN) {
+          this.cartesiaTtsWs.send(JSON.stringify({
+            ...ttsVoiceConfig,
+            transcript: ttsTextBuffer,
+            context_id: pipelineContextId,
+            continue: true,
+            max_buffer_delay_ms: 0
+          }));
+          this.log.info('TTS flushed remaining buffer', { chars: ttsTextBuffer.length });
+        }
+      }
+
+      // Finalize TTS — empty transcript, continue: false
       if (this.cartesiaTtsWs && this.cartesiaTtsWs.readyState === WebSocket.READY_STATE_OPEN) {
         this.cartesiaTtsWs.send(JSON.stringify({
-          model_id: "sonic-3",
+          ...ttsVoiceConfig,
           transcript: "",
-          voice: {
-            mode: "id",
-            id: "a0e99841-438c-4a64-b679-ae501e7d6091"
-          },
-          generation_config: {
-            speed: 1.0
-          },
-          output_format: {
-            container: "raw",
-            encoding: "pcm_s16le",
-            sample_rate: 24000
-          },
-          language: "en",
-          context_id: this.currentContextId,
+          context_id: pipelineContextId,
           continue: false
         }));
       }
@@ -431,15 +584,42 @@ export class VoiceSession extends DurableObject {
       const completionTime = Date.now();
       const totalTime = completionTime - groqRequestStart;
       const tokensPerSecond = Math.round(tokenCount / (totalTime / 1000));
-
       this.log.info(`LLM stream complete: ${totalTime}ms (${tokenCount} tokens, ${tokensPerSecond} tok/s)`);
 
-      // Save assistant response to history
-      this.conversationHistory.push({ role: "assistant", content: assistantMessage });
+      // Store completed response for history commit
+      this.lastCompletedResponse = { text, assistantMessage };
+      this.pipelineRunning = false;
+
+      // Only commit/display if this pipeline's text matches the final accumulated text
+      const isCurrentText = (text === this.pendingTranscript);
+
+      if (isCurrentText && this.speechEndReceived) {
+        this.conversationHistory.push(
+          { role: "user", content: text },
+          { role: "assistant", content: assistantMessage }
+        );
+        this.log.info('History committed (pipeline complete after speech_end)');
+        this.lastCompletedResponse = null;
+        this.turnComplete = true;
+        this.pendingTranscript = "";
+        this.speechEndReceived = false;
+      } else if (!isCurrentText) {
+        this.log.info('Pipeline completed with stale text, suppressing response', {
+          pipelineText: text,
+          pendingTranscript: this.pendingTranscript
+        });
+        // If speech_end already received, we need to restart with the correct text
+        // Otherwise the system deadlocks — no pipeline running, no one to trigger a new one
+        if (this.speechEndReceived && this.pendingTranscript) {
+          this.log.info('Restarting pipeline with correct text after stale completion');
+          this.startSpeculativePipeline(this.pendingTranscript);
+        }
+      }
+
       this.log.info('LLM response complete', { preview: assistantMessage.substring(0, 100) + '...' });
 
-      // Send response to client UI
-      if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
+      // Only send response text for the correct (non-stale) pipeline
+      if (isCurrentText && this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
         this.clientWs.send(JSON.stringify({
           type: 'response',
           text: assistantMessage
@@ -447,15 +627,20 @@ export class VoiceSession extends DurableObject {
       }
 
     } catch (error) {
-      // Handle abort gracefully (not an error)
       if (error.name === 'AbortError') {
         this.log.info('LLM request aborted');
+        // Only reset if this pipeline is still current — aborted pipeline must not clobber new one
+        if (pipelineContextId === this.currentContextId) {
+          this.pipelineRunning = false;
+        }
         return;
       }
 
       this.log.error('LLM error', error);
+      if (pipelineContextId === this.currentContextId) {
+        this.pipelineRunning = false;
+      }
 
-      // Send error to client UI
       if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
         this.clientWs.send(JSON.stringify({
           type: 'error',
