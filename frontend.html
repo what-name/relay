@@ -256,9 +256,6 @@
 
             // If frequency data available, use it; otherwise fall back to synthetic
             if (frequencyData && analyser) {
-                // Get live frequency data
-                analyser.getByteFrequencyData(frequencyData);
-
                 // FORMANT RANGE mapping: 300-3500 Hz (where speech intelligibility lives)
                 // With 512 FFT at 48kHz: 256 bins, ~94 Hz per bin
                 // 300 Hz = bin 3, 3500 Hz = bin 37
@@ -277,14 +274,14 @@
                 const amplitudeWithFloor = Math.max(freqAmplitude, 0.15);
 
                 // Multi-layer wave motion (like original synthetic waves)
-                const w1 = Math.sin(x * 0.012 + t * 0.15 + z * 0.004); // Primary river flow
-                const w2 = Math.sin(x * 0.012 * 2.3 + t * 0.2) * 0.3; // Harmonic micro-ripples
+                const w1 = Math.sin(x * 0.012 + t * 0.18 + z * 0.004); // Primary river flow (faster)
+                const w2 = Math.sin(x * 0.012 * 2.3 + t * 0.24) * 0.3; // Harmonic micro-ripples (faster)
                 const noise = (Math.random() - 0.5) * 0.13 * amplitudeWithFloor; // Organic variation
 
                 const wave = w1 + w2 + noise; // Combine layers
 
                 // Combine: frequency controls amplitude, wave creates flowing motion with texture
-                return amplitudeWithFloor * 250 * wave;
+                return amplitudeWithFloor * 300 * wave;
             }
 
             // Fallback: synthetic waves (for idle/standby states)
@@ -331,8 +328,13 @@
         }
 
         function drawSpectrogram() {
-            // Clear with trail effect (long trails for fluid motion)
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.15)';
+            // Fetch frequency data ONCE per frame (not 12,500 times!)
+            if (frequencyData && analyser) {
+                analyser.getByteFrequencyData(frequencyData);
+            }
+
+            // Clear with trail effect (balanced for substance and crispness)
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
             ctx.fillRect(0, 0, width, height);
 
             // Boot sequence handling
@@ -359,7 +361,7 @@
 
             // Smooth amplitude transition - liquid smooth feel (slower for less jumpiness)
             // NOTE: State locked to 'ai' - no auto-switching when mic is active
-            currentAmplitude += (targetAmplitude - currentAmplitude) * 0.43;
+            currentAmplitude += (targetAmplitude - currentAmplitude) * 0.6;
 
             requestAnimationFrame(drawSpectrogram);
         }
@@ -423,8 +425,8 @@
                     const edgeFade = Math.sin(normalizedX * Math.PI);
 
                     // FIXED: Center X around 0, apply compensation symmetrically, then shift to screen coords
-                    const centeredX = (normalizedX - 0.5) * width * 1.5; // -0.75w to +0.75w
-                    const compensated = centeredX * Math.min(perspectiveCompensation, 2.0);
+                    const centeredX = (normalizedX - 0.5) * width * 1.2; // -0.6w to +0.6w (narrower base)
+                    const compensated = centeredX * Math.min(perspectiveCompensation, 3.0); // Allow 3x for rear lines
                     const x = compensated + width / 2; // Shift back to screen coordinates
 
                     const wave = getWaveform(x, z, time);
@@ -562,7 +564,7 @@
                 // Create analyser for frequency data
                 analyser = audioContext.createAnalyser();
                 analyser.fftSize = 512; // 256 frequency bins (512/2)
-                analyser.smoothingTimeConstant = 0.82; // Smooth frequency transitions (was 0.75)
+                analyser.smoothingTimeConstant = 0.65; // Smooth frequency transitions (was 0.75)
                 analyser.minDecibels = -90; // Lower threshold to prevent saturation
                 analyser.maxDecibels = -25; // Upper threshold (default is -30, raising it reduces clipping)
                 frequencyData = new Uint8Array(analyser.frequencyBinCount);
