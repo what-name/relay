@@ -196,38 +196,95 @@
     </div>
 
     <script>
+        // =====================================================================
+        // RELAY VISUALIZER — Integration Guide
+        // =====================================================================
+        //
+        // ARCHITECTURE:
+        //   3D spectrogram with perspective projection. 50 horizontal lines at
+        //   varying Z-depths, each with wave displacement from getWaveform().
+        //   Z-depth maps to frequency (front=bass, rear=treble, 300-3500 Hz
+        //   formant range). Trail fade creates motion blur. Boot/shutdown
+        //   sequences animate connection state.
+        //
+        // STATE MACHINE: 'standby' → 'idle' → 'human' | 'ai'
+        //   - standby: Disconnected, single breathing line
+        //   - idle:    Connected but silent, gray waves [80, 80, 80]
+        //   - human:   User speaking, red-orange waves [255, 60, 40]
+        //   - ai:      AI speaking, cyan waves [40, 200, 255]
+        //
+        // INTEGRATING WITH THE REAL APP (app.js):
+        //   Currently this file is standalone with its own mic input. To integrate:
+        //
+        //   1. STATE CONTROL — Replace the stateAmplitude auto-switching block
+        //      (in drawSpectrogram) with direct state sets from WebSocket messages:
+        //        - On VAD speech start → currentState = 'human'
+        //        - On AI audio arriving → currentState = 'ai'
+        //        - On silence timeout  → currentState = 'idle'
+        //
+        //   2. HUMAN AUDIO — The mic AnalyserNode is already wired. In the real
+        //      app, reuse the same mic MediaStream that app.js captures, just
+        //      also connect it to an AnalyserNode for this visualizer.
+        //
+        //   3. AI AUDIO — Not wired yet. Need a second AnalyserNode connected
+        //      to the TTS playback chain (app.js playAudio()). When state is
+        //      'ai', getWaveform() should read from the AI analyser instead of
+        //      the mic analyser. Same frequencyData approach, different source.
+        //
+        //   4. COLOR TRANSITIONS — Currently instant swap between state colors.
+        //      TODO: Implement smooth ~500ms lerp between colors using the
+        //      existing lerpColor() function and a transition progress variable.
+        //      Must handle all transitions: idle↔human, idle↔ai, human↔ai.
+        //
+        // TUNING KNOBS (current values):
+        //   River speed:         t * 0.162 in getWaveform() w1 term
+        //   Wave height:         amplitudeWithFloor * 370 in getWaveform()
+        //   Amplitude smoothing: 0.7 (higher=snappier, lower=smoother)
+        //   Analyser smoothing:  0.7 (higher=smoother frequency data between frames)
+        //   Trail fade:          rgba(0,0,0, 0.3) (lower=longer trails, higher=crisper)
+        //   Horizon line:        height * 0.75 in drawActiveSpectrogram()
+        //   Depth lines:         50 (numLines), 250 (steps per line)
+        //   Amplitude floor:     0.15 (minimum wave movement even at rest)
+        //   Noise amount:        0.13 (organic jitter in wave shape)
+        //
+        // KNOWN ISSUES:
+        //   - Chromatic aberration (drawChromaticAberration) is BROKEN — it
+        //     overwrites R channel of every pixel, turning red lines gray.
+        //     Disabled. Needs full rewrite if we want RGB split effect back.
+        //   - ScriptProcessor is deprecated, should migrate to AudioWorklet.
+        //   - State transition is instant (abrupt color change). Needs lerp.
+        //
+        // =====================================================================
+
         const canvas = document.getElementById('spectrogram');
         const ctx = canvas.getContext('2d');
 
         let width, height;
         let time = 0;
-        let lastTimestamp = 0; // For delta time calculation
-        let bootProgress = 0; // 0 to 1
+        let lastTimestamp = 0;
+        let bootProgress = 0;
         let isConnected = false;
         let isShuttingDown = false;
-        let audioContext = null; // Web Audio API context
-        let micStream = null; // Microphone MediaStream
-        let audioProcessor = null; // ScriptProcessor node
-        let audioSource = null; // MediaStreamSource node
-        let analyser = null; // AnalyserNode for frequency data
-        let frequencyData = null; // Uint8Array for frequency bins
 
-        // STATE MACHINE: 'standby', 'idle', 'human', 'ai'
+        // Audio chain: mic → audioSource → analyser → audioProcessor → destination
+        let audioContext = null;
+        let micStream = null;
+        let audioProcessor = null;
+        let audioSource = null;
+        let analyser = null;
+        let frequencyData = null; // Uint8Array, 256 bins from 512 FFT
+
+        // STATE MACHINE (see integration guide above)
         let currentState = 'standby';
-        let targetState = 'idle';
-        let stateTransition = 0; // 0 = fully in current, 1 = fully in target
 
-        // Amplitude simulation (0.0 to 1.0)
-        // In real version: connect this to AnalyserNode.getByteFrequencyData()
+        // Visual amplitude (0.0-1.0) — fast smoothing for responsive wave heights
         let currentAmplitude = 0;
-        let targetAmplitude = 0.1; // Idle has low amplitude
+        let targetAmplitude = 0.1;
 
-        // Separate amplitude for state decisions (fast attack, slow release like audio compressor)
-        // This prevents flickering: visual amplitude (currentAmplitude) stays responsive,
-        // but state decisions use this much more stable signal
+        // State-decision amplitude — slow release prevents flickering between words
+        // (fast attack 0.2, slow release 0.05 — like an audio compressor)
         let stateAmplitude = 0;
 
-        // Auto-demo timer
         let demoTimer = 0;
         let lastStateChange = 0;
 
@@ -256,11 +313,12 @@
             return { x: x2d, y: y2d, scale };
         }
 
-        // Get waveform height based on real frequency data (Z-depth = frequency)
+        // Wave displacement for each point. When mic is active, Z-depth maps to
+        // frequency bin (formant range 300-3500 Hz). Falls back to synthetic waves
+        // when no audio data (idle/standby). For AI audio, wire a second analyser.
         function getWaveform(x, z, t) {
             if (currentState === 'standby' || bootProgress < 1) return 0;
 
-            // If frequency data available, use it; otherwise fall back to synthetic
             if (frequencyData && analyser) {
                 // FORMANT RANGE mapping: 300-3500 Hz (where speech intelligibility lives)
                 // With 512 FFT at 48kHz: 256 bins, ~94 Hz per bin
@@ -694,11 +752,9 @@
             }, 1000);
         }
 
-        // Keyboard controls for testing (state locked to 'ai')
+        // Debug: number keys 0-9 manually set amplitude (for testing without mic)
         document.addEventListener('keydown', (e) => {
             if (!isConnected) return;
-
-            // Number keys for manual amplitude override (for testing)
             if (e.key >= '1' && e.key <= '9') {
                 targetAmplitude = parseInt(e.key) / 10;
             }
