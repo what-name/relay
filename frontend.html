@@ -204,6 +204,10 @@
         let bootProgress = 0; // 0 to 1
         let isConnected = false;
         let isShuttingDown = false;
+        let audioContext = null; // Web Audio API context
+        let micStream = null; // Microphone MediaStream
+        let audioProcessor = null; // ScriptProcessor node
+        let audioSource = null; // MediaStreamSource node
 
         // STATE MACHINE: 'standby', 'idle', 'human', 'ai'
         let currentState = 'standby';
@@ -239,7 +243,7 @@
 
             // Start from below screen (feet) and go up
             const yOffset = height * 0.1; // Start 10% from bottom
-            const y2d = y * scale + yOffset + (height * 0.3 * (1-scale));
+            const y2d = y * scale + yOffset + (height * 0.2 * (1-scale)); // Decreased from 0.3 for more vertical spread
 
             return { x: x2d, y: y2d, scale };
         }
@@ -258,16 +262,16 @@
             } else if (currentState === 'human') {
                 freq = 0.012 + (currentAmplitude * 0.008); // Responsive to loudness
                 chaos = 0.4;
-                height = 100 * currentAmplitude;
+                height = 210 * currentAmplitude; // Middle ground
             } else { // ai
                 freq = 0.01;
                 chaos = 0.2;
-                height = 80 * currentAmplitude;
+                height = 175 * currentAmplitude; // Middle ground between 150-200
             }
 
             // Multiple wave layers
             const w1 = Math.sin(x * freq + t * 0.1 + z * 0.005);
-            const w2 = Math.sin(x * freq * 2.3 + t * 0.15) * 0.5;
+            const w2 = Math.sin(x * freq * 2.3 + t * 0.15) * 0.3; // Reduced from 0.5 for smoother waves
             const noise = (Math.random() - 0.5) * chaos * currentAmplitude;
 
             return (w1 + w2 + noise) * height;
@@ -323,26 +327,9 @@
             time++;
             demoTimer++;
 
-            // Auto demo state changes every 4 seconds
-            if (isConnected && demoTimer - lastStateChange > 240) {
-                lastStateChange = demoTimer;
-                if (currentState === 'idle') {
-                    currentState = Math.random() > 0.5 ? 'human' : 'ai';
-                    targetAmplitude = 0.8;
-                } else {
-                    currentState = 'idle';
-                    targetAmplitude = 0.15;
-                }
-                updateUI();
-            }
-
-            // Smooth amplitude transition (200ms response time simulated)
+            // Smooth amplitude transition - liquid smooth feel
+            // NOTE: State locked to 'ai' - no auto-switching when mic is active
             currentAmplitude += (targetAmplitude - currentAmplitude) * 0.5;
-
-            // Random spikes for realism
-            if (isConnected && currentState !== 'idle' && Math.random() > 0.95) {
-                targetAmplitude = 0.5 + Math.random() * 0.5;
-            }
 
             requestAnimationFrame(drawSpectrogram);
         }
@@ -390,7 +377,7 @@
                 const z = Math.pow(i / numLines, 2) * depth;
                 if (z < 10) continue; // Too close
 
-                const yBase = height * 0.6; // Horizon line
+                const yBase = height * 0.75; // Horizon line (moved lower for more vertical space)
 
                 // TRAPEZOID FIX: Compensate for perspective
                 const projRef = project3D(0, 0, z);
@@ -405,9 +392,10 @@
                     // Edge fade - stronger waves in middle, fading to edges
                     const edgeFade = Math.sin(normalizedX * Math.PI);
 
-                    // FIXED: Apply perspective compensation so rear lines reach edges
-                    const baseWidth = normalizedX * width * 1.5 - width * 0.25;
-                    const x = baseWidth * Math.min(perspectiveCompensation, 2.0); // Cap at 2x for safety
+                    // FIXED: Center X around 0, apply compensation symmetrically, then shift to screen coords
+                    const centeredX = (normalizedX - 0.5) * width * 1.5; // -0.75w to +0.75w
+                    const compensated = centeredX * Math.min(perspectiveCompensation, 2.0);
+                    const x = compensated + width / 2; // Shift back to screen coordinates
 
                     const wave = getWaveform(x, z, time);
                     const finalY = yBase - wave * edgeFade; // Negative because up is y-minus
@@ -508,12 +496,12 @@
         }
 
         // Click handlers
-        document.getElementById('start-overlay').addEventListener('click', function() {
+        document.getElementById('start-overlay').addEventListener('click', async function() {
             this.classList.add('hidden');
-            establishConnection();
+            await initMicrophone();
         });
 
-        document.getElementById('main-status').addEventListener('click', function() {
+        document.getElementById('main-status').addEventListener('click', async function() {
             if (isConnected) {
                 terminateConnection();
             } else if (!document.getElementById('start-overlay').classList.contains('hidden')) {
@@ -521,17 +509,63 @@
             }
         });
 
-        function establishConnection() {
-            isConnected = true;
-            isShuttingDown = false;
-            bootProgress = 0;
-            currentState = 'idle';
-            targetAmplitude = 0.1;
-            lastStateChange = demoTimer;
+        async function initMicrophone() {
+            try {
+                // Request microphone access
+                micStream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        channelCount: 1,
+                        echoCancellation: true,
+                        noiseSuppression: true,
+                        autoGainControl: true
+                    }
+                });
 
-            document.getElementById('main-status').textContent = 'TERMINATE_LINK';
-            document.getElementById('ch').textContent = 'STEREO';
-            updateUI();
+                // Create audio context if not exists
+                if (!audioContext) {
+                    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                }
+
+                // Create audio processing chain
+                audioSource = audioContext.createMediaStreamSource(micStream);
+                audioProcessor = audioContext.createScriptProcessor(2048, 1, 1); // Reduced from 4096 for lower latency (~42ms)
+
+                audioProcessor.onaudioprocess = (e) => {
+                    const samples = e.inputBuffer.getChannelData(0);
+
+                    // Calculate RMS (Root Mean Square) for amplitude
+                    let sum = 0;
+                    for (let i = 0; i < samples.length; i++) {
+                        sum += samples[i] * samples[i];
+                    }
+                    const rms = Math.sqrt(sum / samples.length);
+
+                    // Exponential boost: makes quiet sounds more visible, preserves loud dynamics
+                    // Power of 0.6 compresses the range, multiplier reduced for taller waves
+                    const boosted = Math.pow(rms, 0.6) * 5; // Reduced from 10 since waves are now taller
+                    targetAmplitude = Math.min(boosted, 1.0); // Cap at 1.0 for good dynamic range
+                };
+
+                audioSource.connect(audioProcessor);
+                audioProcessor.connect(audioContext.destination);
+
+                // Lock to AI state (smooth cyan waves)
+                isConnected = true;
+                isShuttingDown = false;
+                bootProgress = 0;
+                currentState = 'ai';
+                targetAmplitude = 0.1;
+
+                document.getElementById('main-status').textContent = 'TERMINATE_LINK';
+                document.getElementById('ch').textContent = 'MONO';
+                updateUI();
+
+                console.log('[MIC] Initialized - locked to AI state (cyan)');
+
+            } catch (error) {
+                console.error('Microphone access failed:', error);
+                alert('Microphone access denied or unavailable');
+            }
         }
 
         function terminateConnection() {
@@ -541,6 +575,29 @@
             document.getElementById('main-status').textContent = 'LINK_TERMINATED';
             document.getElementById('ch').textContent = 'NULL';
 
+            // Clean up audio resources
+            if (audioProcessor) {
+                audioProcessor.disconnect();
+                audioProcessor = null;
+            }
+
+            if (audioSource) {
+                audioSource.disconnect();
+                audioSource = null;
+            }
+
+            if (micStream) {
+                micStream.getTracks().forEach(track => track.stop());
+                micStream = null;
+            }
+
+            if (audioContext) {
+                audioContext.close();
+                audioContext = null;
+            }
+
+            console.log('[MIC] Terminated and cleaned up');
+
             setTimeout(() => {
                 if (!isConnected) {
                     document.getElementById('main-status').textContent = 'ESTABLISH_LINK';
@@ -549,27 +606,11 @@
             }, 1000);
         }
 
-        // Keyboard controls for testing
+        // Keyboard controls for testing (state locked to 'ai')
         document.addEventListener('keydown', (e) => {
             if (!isConnected) return;
 
-            if (e.code === 'Space') {
-                // Toggle between states manually
-                if (currentState === 'idle') {
-                    currentState = 'human';
-                    targetAmplitude = 0.8;
-                } else if (currentState === 'human') {
-                    currentState = 'ai';
-                    targetAmplitude = 0.7;
-                } else {
-                    currentState = 'idle';
-                    targetAmplitude = 0.1;
-                }
-                lastStateChange = demoTimer;
-                updateUI();
-            }
-
-            // Number keys for amplitude
+            // Number keys for manual amplitude override (for testing)
             if (e.key >= '1' && e.key <= '9') {
                 targetAmplitude = parseInt(e.key) / 10;
             }
