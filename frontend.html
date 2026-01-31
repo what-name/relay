@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SIGNAL // VOID</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            background: #000;
+            color: #fff;
+            font-family: 'Space Mono', monospace;
+            overflow: hidden;
+            height: 100vh;
+        }
+
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        .scanlines {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: linear-gradient(
+                to bottom,
+                rgba(255,255,255,0.01) 0%,
+                transparent 50%,
+                rgba(0,0,0,0.05) 50%,
+                rgba(0,0,0,0.05)
+            );
+            background-size: 100% 4px;
+            pointer-events: none;
+            z-index: 3;
+        }
+
+        /* Minimal vignette just for depth, not that gray blob */
+        .vignette-subtle {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: radial-gradient(circle at center, transparent 40%, rgba(0,0,0,0.4) 100%);
+            pointer-events: none;
+            z-index: 4;
+        }
+
+        .ui-layer {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 10;
+            pointer-events: none;
+        }
+
+        .status {
+            position: absolute;
+            bottom: 60px;
+            left: 50%;
+            transform: translateX(-50%);
+            font-size: 12px;
+            letter-spacing: 0.5em;
+            color: rgba(255, 255, 255, 0.4);
+            text-transform: uppercase;
+            pointer-events: auto;
+            cursor: pointer;
+            transition: all 0.3s;
+            padding: 10px 20px;
+            border: 1px solid rgba(255,255,255,0.1);
+            background: rgba(0,0,0,0.5);
+        }
+
+        .status:hover {
+            border-color: rgba(255,255,255,0.3);
+            background: rgba(255,255,255,0.05);
+        }
+
+        .corner-l, .corner-r {
+            position: absolute;
+            top: 40px;
+            font-size: 10px;
+            letter-spacing: 0.3em;
+            color: rgba(255, 255, 255, 0.25);
+        }
+
+        .corner-l { left: 40px; }
+        .corner-r { right: 40px; text-align: right; }
+
+        .state-indicator {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 10px;
+            letter-spacing: 0.5em;
+            color: rgba(255, 255, 255, 0.15);
+            opacity: 0;
+            transition: opacity 0.5s;
+            pointer-events: none;
+        }
+
+        .state-indicator.visible {
+            opacity: 1;
+        }
+
+        .start-overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.9);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 20;
+            cursor: pointer;
+            transition: opacity 0.8s;
+        }
+
+        .start-overlay.hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        .start-text {
+            font-size: 12px;
+            letter-spacing: 0.8em;
+            color: rgba(255, 255, 255, 0.6);
+            animation: pulse 3s infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 0.4; }
+            50% { opacity: 0.9; }
+        }
+
+        .freq-readout {
+            position: absolute;
+            right: 40px;
+            bottom: 40px;
+            font-size: 9px;
+            color: rgba(255, 255, 255, 0.15);
+            text-align: right;
+            line-height: 1.8;
+            letter-spacing: 0.1em;
+        }
+
+        .boot-line {
+            position: absolute;
+            left: 0;
+            height: 2px;
+            background: rgba(255, 255, 255, 0.8);
+            box-shadow: 0 0 10px rgba(255,255,255,0.5);
+            opacity: 0;
+        }
+    </style>
+<base target="_blank">
+</head>
+<body>
+
+    <canvas id="spectrogram"></canvas>
+    <div class="scanlines"></div>
+    <div class="vignette-subtle"></div>
+
+    <div class="ui-layer">
+        <div class="corner-l">SIGNAL_ANALYZER_V3</div>
+        <div class="corner-r" id="connection-status">OFFLINE</div>
+
+        <div class="state-indicator" id="state-text">LISTENING</div>
+
+        <div class="status" id="main-status">
+            ESTABLISH_LINK
+        </div>
+
+        <div class="freq-readout">
+            <div>HZ | <span id="hz">00000</span></div>
+            <div>DB | <span id="db">-INF</span></div>
+            <div>CH | <span id="ch">NULL</span></div>
+            <div>MODE | <span id="mode">STANDBY</span></div>
+        </div>
+    </div>
+
+    <div class="start-overlay" id="start-overlay">
+        <div class="start-text">INITIATE_CONNECTION</div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('spectrogram');
+        const ctx = canvas.getContext('2d');
+
+        let width, height;
+        let time = 0;
+        let bootProgress = 0; // 0 to 1
+        let isConnected = false;
+        let isShuttingDown = false;
+
+        // STATE MACHINE: 'standby', 'idle', 'human', 'ai'
+        let currentState = 'standby';
+        let targetState = 'idle';
+        let stateTransition = 0; // 0 = fully in current, 1 = fully in target
+
+        // Amplitude simulation (0.0 to 1.0)
+        // In real version: connect this to AnalyserNode.getByteFrequencyData()
+        let currentAmplitude = 0;
+        let targetAmplitude = 0.1; // Idle has low amplitude
+
+        // Auto-demo timer
+        let demoTimer = 0;
+        let lastStateChange = 0;
+
+        function resize() {
+            width = canvas.width = window.innerWidth;
+            height = canvas.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // 3D Projection - WIDE field of view, edge to edge
+        function project3D(x, y, z) {
+            // FOV widened to fill screen edge-to-edge
+            const fov = 600;
+            const distance = 400; // Closer vanishing point
+            const scale = fov / (fov + z + distance);
+
+            // Wide spread - multiplied by 1.8 to push to edges
+            const spread = 1.8;
+            const x2d = (x - width/2) * scale * spread + width/2;
+
+            // Start from below screen (feet) and go up
+            const yOffset = height * 0.1; // Start 10% from bottom
+            const y2d = y * scale + yOffset + (height * 0.3 * (1-scale));
+
+            return { x: x2d, y: y2d, scale };
+        }
+
+        // Get waveform height based on state and amplitude
+        function getWaveform(x, z, t) {
+            if (currentState === 'standby' || bootProgress < 1) return 0;
+
+            // Base frequency depends on state
+            let freq, chaos, height;
+
+            if (currentState === 'idle') {
+                freq = 0.005;
+                chaos = 0.1;
+                height = 20 * currentAmplitude;
+            } else if (currentState === 'human') {
+                freq = 0.012 + (currentAmplitude * 0.008); // Responsive to loudness
+                chaos = 0.4;
+                height = 100 * currentAmplitude;
+            } else { // ai
+                freq = 0.01;
+                chaos = 0.2;
+                height = 80 * currentAmplitude;
+            }
+
+            // Multiple wave layers
+            const w1 = Math.sin(x * freq + t * 0.1 + z * 0.005);
+            const w2 = Math.sin(x * freq * 2.3 + t * 0.15) * 0.5;
+            const noise = (Math.random() - 0.5) * chaos * currentAmplitude;
+
+            return (w1 + w2 + noise) * height;
+        }
+
+        // Color interpolation
+        function lerpColor(c1, c2, t) {
+            return c1.map((c, i) => Math.floor(c + (c2[i] - c) * t));
+        }
+
+        function getStateColor(intensity, z) {
+            // Colors: RGB arrays
+            const idle = [80, 80, 80];      // Gray
+            const human = [255, 60, 40];    // Red-orange
+            const ai = [40, 200, 255];      // Cyan
+
+            let color;
+            if (currentState === 'idle') color = idle;
+            else if (currentState === 'human') color = human;
+            else color = ai;
+
+            // Depth fade - closer = brighter
+            const depthFade = 1 - (z / 3000);
+            const alpha = (0.1 + intensity * 0.6) * depthFade * (isShuttingDown ? (1-bootProgress) : bootProgress);
+
+            return `rgba(${color[0]}, ${color[1]}, ${color[2]}, ${alpha})`;
+        }
+
+        function drawSpectrogram() {
+            // Clear with trail effect (long trails for fluid motion)
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.15)';
+            ctx.fillRect(0, 0, width, height);
+
+            // Boot sequence handling
+            if (isConnected && bootProgress < 1) {
+                bootProgress += 0.03;
+                drawBootSequence();
+            } else if (isShuttingDown) {
+                bootProgress -= 0.02;
+                if (bootProgress <= 0) {
+                    bootProgress = 0;
+                    isShuttingDown = false;
+                    isConnected = false;
+                    currentState = 'standby';
+                }
+                drawActiveSpectrogram();
+            } else if (isConnected) {
+                drawActiveSpectrogram();
+            } else {
+                drawStandby();
+            }
+
+            time++;
+            demoTimer++;
+
+            // Auto demo state changes every 4 seconds
+            if (isConnected && demoTimer - lastStateChange > 240) {
+                lastStateChange = demoTimer;
+                if (currentState === 'idle') {
+                    currentState = Math.random() > 0.5 ? 'human' : 'ai';
+                    targetAmplitude = 0.8;
+                } else {
+                    currentState = 'idle';
+                    targetAmplitude = 0.15;
+                }
+                updateUI();
+            }
+
+            // Smooth amplitude transition (200ms response time simulated)
+            currentAmplitude += (targetAmplitude - currentAmplitude) * 0.5;
+
+            // Random spikes for realism
+            if (isConnected && currentState !== 'idle' && Math.random() > 0.95) {
+                targetAmplitude = 0.5 + Math.random() * 0.5;
+            }
+
+            requestAnimationFrame(drawSpectrogram);
+        }
+
+        function drawStandby() {
+            // Minimal single line breathing
+            const y = height * 0.8 + Math.sin(time * 0.03) * 5;
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(width, y);
+            ctx.stroke();
+        }
+
+        function drawBootSequence() {
+            // Horizontal scan line moving down
+            const scanY = height * 0.3 + (bootProgress * height * 0.5);
+
+            ctx.strokeStyle = `rgba(255, 255, 255, ${bootProgress})`;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(0, scanY);
+            ctx.lineTo(width, scanY);
+            ctx.stroke();
+
+            // Scan glow
+            ctx.shadowBlur = 20;
+            ctx.shadowColor = 'rgba(255,255,255,0.5)';
+            ctx.stroke();
+            ctx.shadowBlur = 0;
+
+            // Fade in the spectrogram from the scan line down
+            if (bootProgress > 0.3) {
+                drawActiveSpectrogram(true);
+            }
+        }
+
+        function drawActiveSpectrogram(duringBoot = false) {
+            const numLines = duringBoot ? Math.floor((bootProgress - 0.3) * 50) : 50;
+            const depth = 3000;
+
+            for (let i = 0; i < numLines; i++) {
+                // Distribute lines with exponential spacing for perspective
+                const z = Math.pow(i / numLines, 2) * depth;
+                if (z < 10) continue; // Too close
+
+                const yBase = height * 0.6; // Horizon line
+
+                // TRAPEZOID FIX: Compensate for perspective
+                const projRef = project3D(0, 0, z);
+                const perspectiveCompensation = 1 / projRef.scale;
+
+                ctx.beginPath();
+
+                // Draw full width line with waveform
+                const steps = 250;
+                for (let s = 0; s <= steps; s++) {
+                    const normalizedX = s / steps; // 0 to 1
+                    // Edge fade - stronger waves in middle, fading to edges
+                    const edgeFade = Math.sin(normalizedX * Math.PI);
+
+                    // FIXED: Apply perspective compensation so rear lines reach edges
+                    const baseWidth = normalizedX * width * 1.5 - width * 0.25;
+                    const x = baseWidth * Math.min(perspectiveCompensation, 2.0); // Cap at 2x for safety
+
+                    const wave = getWaveform(x, z, time);
+                    const finalY = yBase - wave * edgeFade; // Negative because up is y-minus
+
+                    const projected = project3D(x, finalY, z);
+
+                    if (s === 0) {
+                        ctx.moveTo(projected.x, projected.y);
+                    } else {
+                        ctx.lineTo(projected.x, projected.y);
+                    }
+                }
+
+                // Color
+                const intensity = currentAmplitude;
+                ctx.strokeStyle = getStateColor(intensity, z);
+                ctx.lineWidth = (1.5 * (1 - z/depth) + 0.5) * (isShuttingDown ? bootProgress : 1);
+                ctx.stroke();
+
+                // Occasional vertical striations (the "detailed spectrogram" look)
+                if (currentAmplitude > 0.3 && Math.random() > 0.95 - (currentAmplitude * 0.1)) {
+                    const x = Math.random() * width;
+                    const wave = getWaveform(x, z, time);
+                    const p1 = project3D(x, yBase - wave, z);
+                    const p2 = project3D(x, yBase - wave - 150 * currentAmplitude, z);
+
+                    ctx.beginPath();
+                    ctx.moveTo(p1.x, p1.y);
+                    ctx.lineTo(p2.x, p2.y);
+                    ctx.strokeStyle = currentState === 'human' ?
+                        `rgba(255, 100, 80, ${0.4 * (1-z/depth)})` :
+                        `rgba(80, 200, 255, ${0.4 * (1-z/depth)})`;
+                    ctx.lineWidth = 0.5;
+                    ctx.stroke();
+                }
+            }
+
+            // Chromatic aberration simulation - shift red/blue channels slightly
+            if (currentAmplitude > 0.5) {
+                drawChromaticAberration();
+            }
+        }
+
+        function drawChromaticAberration() {
+            // Global composite operation for RGB split effect
+            const imageData = ctx.getImageData(0, 0, width, height);
+            const data = imageData.data;
+
+            // Subtle shift - only on bright pixels to save performance
+            for (let i = 0; i < data.length; i += 4) {
+                if (data[i] > 100 || data[i+1] > 100 || data[i+2] > 100) {
+                    // Shift red left slightly
+                    if (i % (width * 4) > 4) {
+                        data[i - 4] = data[i] * 0.3;
+                    }
+                }
+            }
+            ctx.putImageData(imageData, 0, 0);
+        }
+
+        function updateUI() {
+            const stateText = document.getElementById('state-text');
+            const modeText = document.getElementById('mode');
+            const connText = document.getElementById('connection-status');
+
+            if (!isConnected) {
+                stateText.classList.remove('visible');
+                modeText.textContent = 'STANDBY';
+                connText.textContent = 'OFFLINE';
+                return;
+            }
+
+            connText.textContent = 'ONLINE';
+            stateText.classList.add('visible');
+
+            if (currentState === 'idle') {
+                stateText.textContent = 'SILENCE';
+                stateText.style.color = 'rgba(255,255,255,0.2)';
+                modeText.textContent = 'IDLE';
+            } else if (currentState === 'human') {
+                stateText.textContent = 'HUMAN_TRANSMITTING';
+                stateText.style.color = 'rgba(255,80,60,0.6)';
+                modeText.textContent = 'RECV_HUMAN';
+            } else {
+                stateText.textContent = 'AI_TRANSMITTING';
+                stateText.style.color = 'rgba(60,200,255,0.6)';
+                modeText.textContent = 'RECV_AI';
+            }
+
+            // Fake freq updates
+            if (currentState === 'human') {
+                document.getElementById('hz').textContent = (85 + Math.random() * 255).toFixed(0).padStart(5, '0');
+                document.getElementById('db').textContent = '-' + (Math.random() * 20 + 5).toFixed(1);
+            } else if (currentState === 'ai') {
+                document.getElementById('hz').textContent = (400 + Math.random() * 400).toFixed(0).padStart(5, '0');
+                document.getElementById('db').textContent = '-' + (Math.random() * 15 + 10).toFixed(1);
+            }
+        }
+
+        // Click handlers
+        document.getElementById('start-overlay').addEventListener('click', function() {
+            this.classList.add('hidden');
+            establishConnection();
+        });
+
+        document.getElementById('main-status').addEventListener('click', function() {
+            if (isConnected) {
+                terminateConnection();
+            } else if (!document.getElementById('start-overlay').classList.contains('hidden')) {
+                document.getElementById('start-overlay').click();
+            }
+        });
+
+        function establishConnection() {
+            isConnected = true;
+            isShuttingDown = false;
+            bootProgress = 0;
+            currentState = 'idle';
+            targetAmplitude = 0.1;
+            lastStateChange = demoTimer;
+
+            document.getElementById('main-status').textContent = 'TERMINATE_LINK';
+            document.getElementById('ch').textContent = 'STEREO';
+            updateUI();
+        }
+
+        function terminateConnection() {
+            isShuttingDown = true;
+            currentState = 'idle';
+            targetAmplitude = 0;
+            document.getElementById('main-status').textContent = 'LINK_TERMINATED';
+            document.getElementById('ch').textContent = 'NULL';
+
+            setTimeout(() => {
+                if (!isConnected) {
+                    document.getElementById('main-status').textContent = 'ESTABLISH_LINK';
+                    document.getElementById('start-overlay').classList.remove('hidden');
+                }
+            }, 1000);
+        }
+
+        // Keyboard controls for testing
+        document.addEventListener('keydown', (e) => {
+            if (!isConnected) return;
+
+            if (e.code === 'Space') {
+                // Toggle between states manually
+                if (currentState === 'idle') {
+                    currentState = 'human';
+                    targetAmplitude = 0.8;
+                } else if (currentState === 'human') {
+                    currentState = 'ai';
+                    targetAmplitude = 0.7;
+                } else {
+                    currentState = 'idle';
+                    targetAmplitude = 0.1;
+                }
+                lastStateChange = demoTimer;
+                updateUI();
+            }
+
+            // Number keys for amplitude
+            if (e.key >= '1' && e.key <= '9') {
+                targetAmplitude = parseInt(e.key) / 10;
+            }
+            if (e.key === '0') targetAmplitude = 0.05;
+        });
+
+        // Start loop
+        drawSpectrogram();
+    </script>
+</body>
+</html>
