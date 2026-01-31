@@ -208,6 +208,8 @@
         let micStream = null; // Microphone MediaStream
         let audioProcessor = null; // ScriptProcessor node
         let audioSource = null; // MediaStreamSource node
+        let analyser = null; // AnalyserNode for frequency data
+        let frequencyData = null; // Uint8Array for frequency bins
 
         // STATE MACHINE: 'standby', 'idle', 'human', 'ai'
         let currentState = 'standby';
@@ -248,30 +250,58 @@
             return { x: x2d, y: y2d, scale };
         }
 
-        // Get waveform height based on state and amplitude
+        // Get waveform height based on real frequency data (Z-depth = frequency)
         function getWaveform(x, z, t) {
             if (currentState === 'standby' || bootProgress < 1) return 0;
 
-            // Base frequency depends on state
+            // If frequency data available, use it; otherwise fall back to synthetic
+            if (frequencyData && analyser) {
+                // Get live frequency data
+                analyser.getByteFrequencyData(frequencyData);
+
+                // FORMANT RANGE mapping: 300-3500 Hz (where speech intelligibility lives)
+                // With 512 FFT at 48kHz: 256 bins, ~94 Hz per bin
+                // 300 Hz = bin 3, 3500 Hz = bin 37
+                const zNormalized = z / 3000; // 0 to 1
+                const binIndex = Math.floor(3 + zNormalized * 34); // Maps to bins 3-37 (300-3500 Hz)
+
+                const freqValue = frequencyData[binIndex] || 0; // 0-255
+                let freqAmplitude = freqValue / 255; // 0-1
+
+                // SMOOTH gradient gain: compress low freqs (too loud), boost high freqs (too quiet)
+                // Gradient from 0.6x at bin 3 → 1.5x at bin 37
+                const gainGradient = 0.6 + ((binIndex - 3) / 34) * 0.9; // 0.6 to 1.5
+                freqAmplitude = Math.min(freqAmplitude * gainGradient, 1.0);
+
+                // Ensure minimum movement at rest (idle state shows gentle waves)
+                const amplitudeWithFloor = Math.max(freqAmplitude, 0.15);
+
+                // Multi-layer wave motion (like original synthetic waves)
+                const w1 = Math.sin(x * 0.012 + t * 0.15 + z * 0.004); // Primary river flow
+                const w2 = Math.sin(x * 0.012 * 2.3 + t * 0.2) * 0.3; // Harmonic micro-ripples
+                const noise = (Math.random() - 0.5) * 0.2 * amplitudeWithFloor; // Organic variation
+
+                const wave = w1 + w2 + noise; // Combine layers
+
+                // Combine: frequency controls amplitude, wave creates flowing motion with texture
+                return amplitudeWithFloor * 250 * wave;
+            }
+
+            // Fallback: synthetic waves (for idle/standby states)
             let freq, chaos, height;
 
             if (currentState === 'idle') {
                 freq = 0.005;
                 chaos = 0.1;
                 height = 20 * currentAmplitude;
-            } else if (currentState === 'human') {
-                freq = 0.012 + (currentAmplitude * 0.008); // Responsive to loudness
-                chaos = 0.4;
-                height = 210 * currentAmplitude; // Middle ground
-            } else { // ai
+            } else {
                 freq = 0.01;
                 chaos = 0.2;
-                height = 175 * currentAmplitude; // Middle ground between 150-200
+                height = 175 * currentAmplitude;
             }
 
-            // Multiple wave layers
             const w1 = Math.sin(x * freq + t * 0.1 + z * 0.005);
-            const w2 = Math.sin(x * freq * 2.3 + t * 0.15) * 0.3; // Reduced from 0.5 for smoother waves
+            const w2 = Math.sin(x * freq * 2.3 + t * 0.15) * 0.3;
             const noise = (Math.random() - 0.5) * chaos * currentAmplitude;
 
             return (w1 + w2 + noise) * height;
@@ -327,9 +357,9 @@
             time++;
             demoTimer++;
 
-            // Smooth amplitude transition - liquid smooth feel
+            // Smooth amplitude transition - liquid smooth feel (slower for less jumpiness)
             // NOTE: State locked to 'ai' - no auto-switching when mic is active
-            currentAmplitude += (targetAmplitude - currentAmplitude) * 0.5;
+            currentAmplitude += (targetAmplitude - currentAmplitude) * 0.4;
 
             requestAnimationFrame(drawSpectrogram);
         }
@@ -528,12 +558,21 @@
 
                 // Create audio processing chain
                 audioSource = audioContext.createMediaStreamSource(micStream);
+
+                // Create analyser for frequency data
+                analyser = audioContext.createAnalyser();
+                analyser.fftSize = 512; // 256 frequency bins (512/2)
+                analyser.smoothingTimeConstant = 0.85; // More smoothing to reduce fast switching (was 0.7)
+                analyser.minDecibels = -90; // Lower threshold to prevent saturation
+                analyser.maxDecibels = -25; // Upper threshold (default is -30, raising it reduces clipping)
+                frequencyData = new Uint8Array(analyser.frequencyBinCount);
+
                 audioProcessor = audioContext.createScriptProcessor(2048, 1, 1); // Reduced from 4096 for lower latency (~42ms)
 
                 audioProcessor.onaudioprocess = (e) => {
                     const samples = e.inputBuffer.getChannelData(0);
 
-                    // Calculate RMS (Root Mean Square) for amplitude
+                    // Calculate RMS (Root Mean Square) for overall amplitude
                     let sum = 0;
                     for (let i = 0; i < samples.length; i++) {
                         sum += samples[i] * samples[i];
@@ -546,7 +585,9 @@
                     targetAmplitude = Math.min(boosted, 1.0); // Cap at 1.0 for good dynamic range
                 };
 
-                audioSource.connect(audioProcessor);
+                // Connect: mic → analyser → processor → destination
+                audioSource.connect(analyser);
+                analyser.connect(audioProcessor);
                 audioProcessor.connect(audioContext.destination);
 
                 // Lock to AI state (smooth cyan waves)
@@ -581,6 +622,11 @@
                 audioProcessor = null;
             }
 
+            if (analyser) {
+                analyser.disconnect();
+                analyser = null;
+            }
+
             if (audioSource) {
                 audioSource.disconnect();
                 audioSource = null;
@@ -595,6 +641,8 @@
                 audioContext.close();
                 audioContext = null;
             }
+
+            frequencyData = null;
 
             console.log('[MIC] Terminated and cleaned up');
 
