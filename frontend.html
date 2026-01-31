@@ -201,6 +201,7 @@
 
         let width, height;
         let time = 0;
+        let lastTimestamp = 0; // For delta time calculation
         let bootProgress = 0; // 0 to 1
         let isConnected = false;
         let isShuttingDown = false;
@@ -220,6 +221,11 @@
         // In real version: connect this to AnalyserNode.getByteFrequencyData()
         let currentAmplitude = 0;
         let targetAmplitude = 0.1; // Idle has low amplitude
+
+        // Separate amplitude for state decisions (fast attack, slow release like audio compressor)
+        // This prevents flickering: visual amplitude (currentAmplitude) stays responsive,
+        // but state decisions use this much more stable signal
+        let stateAmplitude = 0;
 
         // Auto-demo timer
         let demoTimer = 0;
@@ -274,14 +280,14 @@
                 const amplitudeWithFloor = Math.max(freqAmplitude, 0.15);
 
                 // Multi-layer wave motion (like original synthetic waves)
-                const w1 = Math.sin(x * 0.012 + t * 0.18 + z * 0.004); // Primary river flow (faster)
+                const w1 = Math.sin(x * 0.012 + t * 0.162 + z * 0.004); // Primary river flow
                 const w2 = Math.sin(x * 0.012 * 2.3 + t * 0.24) * 0.3; // Harmonic micro-ripples (faster)
                 const noise = (Math.random() - 0.5) * 0.13 * amplitudeWithFloor; // Organic variation
 
                 const wave = w1 + w2 + noise; // Combine layers
 
                 // Combine: frequency controls amplitude, wave creates flowing motion with texture
-                return amplitudeWithFloor * 300 * wave;
+                return amplitudeWithFloor * 370 * wave;
             }
 
             // Fallback: synthetic waves (for idle/standby states)
@@ -327,7 +333,24 @@
             return `rgba(${color[0]}, ${color[1]}, ${color[2]}, ${alpha})`;
         }
 
-        function drawSpectrogram() {
+        function drawSpectrogram(timestamp = 0) {
+            // Frame-rate independent timing (fixes battery/power state speed bug)
+            if (lastTimestamp === 0) {
+                lastTimestamp = timestamp;
+                // On first call, use 1.0 (60fps frame) as default increment
+                var timeIncrement = 1.0;
+            } else {
+                const deltaTime = timestamp - lastTimestamp;
+                lastTimestamp = timestamp;
+
+                // Normalize to 60fps baseline: if 16.67ms passed, add 1.0 to time
+                // This makes animation consistent regardless of actual frame rate (30fps, 60fps, 120fps)
+                var timeIncrement = deltaTime / 16.67;
+            }
+
+            time += timeIncrement;
+            demoTimer += timeIncrement;
+
             // Fetch frequency data ONCE per frame (not 12,500 times!)
             if (frequencyData && analyser) {
                 analyser.getByteFrequencyData(frequencyData);
@@ -339,10 +362,10 @@
 
             // Boot sequence handling
             if (isConnected && bootProgress < 1) {
-                bootProgress += 0.03;
+                bootProgress += 0.03 * timeIncrement;
                 drawBootSequence();
             } else if (isShuttingDown) {
-                bootProgress -= 0.02;
+                bootProgress -= 0.02 * timeIncrement;
                 if (bootProgress <= 0) {
                     bootProgress = 0;
                     isShuttingDown = false;
@@ -356,12 +379,26 @@
                 drawStandby();
             }
 
-            time++;
-            demoTimer++;
-
             // Smooth amplitude transition - liquid smooth feel (slower for less jumpiness)
-            // NOTE: State locked to 'ai' - no auto-switching when mic is active
-            currentAmplitude += (targetAmplitude - currentAmplitude) * 0.6;
+            currentAmplitude += (targetAmplitude - currentAmplitude) * 0.7;
+
+            // State amplitude: fast attack, slow release (like an audio compressor)
+            // Prevents flickering between idle/human during natural speech gaps
+            if (targetAmplitude > stateAmplitude) {
+                stateAmplitude += (targetAmplitude - stateAmplitude) * 0.2;
+            } else {
+                stateAmplitude += (targetAmplitude - stateAmplitude) * 0.05;
+            }
+
+            // Auto-switch color based on stable stateAmplitude
+            if (isConnected) {
+                if (stateAmplitude > 0.2) {
+                    currentState = 'human';
+                } else if (stateAmplitude < 0.1) {
+                    currentState = 'idle';
+                }
+                updateUI();
+            }
 
             requestAnimationFrame(drawSpectrogram);
         }
@@ -465,10 +502,11 @@
                 }
             }
 
-            // Chromatic aberration simulation - shift red/blue channels slightly
-            if (currentAmplitude > 0.5) {
-                drawChromaticAberration();
-            }
+            // Chromatic aberration disabled - was crushing red channel, making lines look gray
+            // TODO: rewrite properly if we want this effect back
+            // if (currentAmplitude > 0.5) {
+            //     drawChromaticAberration();
+            // }
         }
 
         function drawChromaticAberration() {
@@ -564,7 +602,7 @@
                 // Create analyser for frequency data
                 analyser = audioContext.createAnalyser();
                 analyser.fftSize = 512; // 256 frequency bins (512/2)
-                analyser.smoothingTimeConstant = 0.65; // Smooth frequency transitions (was 0.75)
+                analyser.smoothingTimeConstant = 0.7; // Smooth frequency transitions
                 analyser.minDecibels = -90; // Lower threshold to prevent saturation
                 analyser.maxDecibels = -25; // Upper threshold (default is -30, raising it reduces clipping)
                 frequencyData = new Uint8Array(analyser.frequencyBinCount);
@@ -592,18 +630,18 @@
                 analyser.connect(audioProcessor);
                 audioProcessor.connect(audioContext.destination);
 
-                // Lock to AI state (smooth cyan waves)
+                // Start in idle (gray), will auto-switch to human (red) when talking
                 isConnected = true;
                 isShuttingDown = false;
                 bootProgress = 0;
-                currentState = 'ai';
+                currentState = 'idle';
                 targetAmplitude = 0.1;
 
                 document.getElementById('main-status').textContent = 'TERMINATE_LINK';
                 document.getElementById('ch').textContent = 'MONO';
                 updateUI();
 
-                console.log('[MIC] Initialized - locked to AI state (cyan)');
+                console.log('[MIC] Initialized - auto-switching: gray (idle) → red (human)');
 
             } catch (error) {
                 console.error('Microphone access failed:', error);
