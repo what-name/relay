@@ -279,7 +279,7 @@
                 // Multi-layer wave motion (like original synthetic waves)
                 const w1 = Math.sin(x * 0.012 + t * 0.15 + z * 0.004); // Primary river flow
                 const w2 = Math.sin(x * 0.012 * 2.3 + t * 0.2) * 0.3; // Harmonic micro-ripples
-                const noise = (Math.random() - 0.5) * 0.2 * amplitudeWithFloor; // Organic variation
+                const noise = (Math.random() - 0.5) * 0.13 * amplitudeWithFloor; // Organic variation
 
                 const wave = w1 + w2 + noise; // Combine layers
 
@@ -359,7 +359,7 @@
 
             // Smooth amplitude transition - liquid smooth feel (slower for less jumpiness)
             // NOTE: State locked to 'ai' - no auto-switching when mic is active
-            currentAmplitude += (targetAmplitude - currentAmplitude) * 0.4;
+            currentAmplitude += (targetAmplitude - currentAmplitude) * 0.43;
 
             requestAnimationFrame(drawSpectrogram);
         }
@@ -562,7 +562,7 @@
                 // Create analyser for frequency data
                 analyser = audioContext.createAnalyser();
                 analyser.fftSize = 512; // 256 frequency bins (512/2)
-                analyser.smoothingTimeConstant = 0.85; // More smoothing to reduce fast switching (was 0.7)
+                analyser.smoothingTimeConstant = 0.82; // Smooth frequency transitions (was 0.75)
                 analyser.minDecibels = -90; // Lower threshold to prevent saturation
                 analyser.maxDecibels = -25; // Upper threshold (default is -30, raising it reduces clipping)
                 frequencyData = new Uint8Array(analyser.frequencyBinCount);
