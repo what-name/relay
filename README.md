@@ -100,15 +100,50 @@ The Worker automatically pins Durable Objects near Groq/Cartesia datacenters bas
 - **Australia** → `oc` (Oceania)
 - **Asia** → `wnam` (US West)
 
-Cartesia API endpoints are auto-selected per region (`api-eu.cartesia.ai` for EU, `api-us.cartesia.ai` for US). Discovered via Cartesia Discord — undocumented but confirmed working.
+Currently using `api.cartesia.ai` (global routing). Regional endpoints exist (`api-eu.cartesia.ai`, `api-us.cartesia.ai`) but testing showed the global endpoint performs comparably from EU and avoids hardcoding assumptions about where Cartesia routes fastest.
 
 ## Cost
 
-Approximately **$0.01 per minute** of conversation:
+### Measured (2026-02-01)
+
+A 3-minute conversation used **2,781 Cartesia credits** (verified against dashboard). Our char-counting logs reported 3,160 — the ~12% overcount is because canceled TTS contexts stop processing before all sent chars are billed.
+
+| Metric | Value |
+|--------|-------|
+| Avg chars per response | ~120 |
+| Chars per 3-min conversation | ~2,800 |
+| Waste rate (barge-in cancels) | 11-23% |
+| False trigger rate (VAD misfire) | ~3% |
+
+### Cost per minute (our stack vs alternatives)
+
+| Stack | $/min | Notes |
+|-------|-------|-------|
+| **Relay (Cartesia overage)** | ~$0.06 | $65/1M credits, current rate |
+| **Relay (Cartesia Startup)** | ~$0.04 | 1.25M credits/$49/mo |
+| **Relay (Cartesia Scale)** | ~$0.04 | 8M credits/$300/mo |
+| **ElevenLabs Conversational AI** | $0.10 | Fully managed, bundled LLM+TTS |
+| **ElevenLabs Business (annual)** | $0.08 | Same, annual discount |
+
+### Cartesia TTS pricing tiers
+
+| Plan | Credits/mo | Price | $/1k chars |
+|------|-----------|-------|-----------|
+| Pro | included | $5/mo | — |
+| Startup | 1.25M | $49/mo | $0.039 |
+| Scale | 8M | $300/mo | $0.038 |
+| Overage | — | $65/1M | $0.065 |
+
+At overage rates, 1M credits ≈ 360 three-minute conversations. On Startup plan, ~450 conversations/mo.
+
+### Component breakdown
+
 - Cartesia STT: ~$0.003/min
 - Groq LLM: ~$0.0008/min
-- Cartesia TTS: ~$0.006/min
+- Cartesia TTS: ~$0.04-0.06/min (dominates cost)
 - Cloudflare DO: ~$0.0002/min
+
+TTS is 80%+ of total cost. Biggest savings levers: shorter responses and clean cancellation on interrupt.
 
 ## Debugging
 

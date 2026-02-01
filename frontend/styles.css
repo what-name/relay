@@ -60,27 +60,29 @@ canvas {
     transform: translateX(-50%);
     font-size: 12px;
     letter-spacing: 0.5em;
-    color: rgba(255, 255, 255, 0.4);
+    color: rgba(255, 255, 255, 0.5);
     text-transform: uppercase;
     pointer-events: auto;
     cursor: pointer;
     transition: all 0.3s;
     padding: 10px 20px;
-    border: 1px solid rgba(255,255,255,0.1);
+    border: 1px solid rgba(255,255,255,0.15);
     background: rgba(0,0,0,0.5);
 }
 
 .status:hover {
-    border-color: rgba(255,255,255,0.3);
-    background: rgba(255,255,255,0.05);
+    border-color: rgba(255,255,255,0.4);
+    background: rgba(255,255,255,0.08);
+    color: rgba(255, 255, 255, 0.8);
 }
 
 .corner-l, .corner-r {
     position: absolute;
     top: 40px;
-    font-size: 10px;
+    font-size: 14px;
+    font-weight: 700;
     letter-spacing: 0.3em;
-    color: rgba(255, 255, 255, 0.25);
+    color: rgba(255, 255, 255, 0.5);
 }
 
 .corner-l { left: 40px; }
@@ -91,9 +93,9 @@ canvas {
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);
-    font-size: 10px;
+    font-size: 12px;
     letter-spacing: 0.5em;
-    color: rgba(255, 255, 255, 0.15);
+    color: rgba(255, 255, 255, 0.3);
     opacity: 0;
     transition: opacity 0.5s;
     pointer-events: none;
@@ -103,45 +105,3 @@ canvas {
     opacity: 1;
 }
 
-.start-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background: rgba(0,0,0,0.9);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 20;
-    cursor: pointer;
-    transition: opacity 0.8s;
-}
-
-.start-overlay.hidden {
-    opacity: 0;
-    pointer-events: none;
-}
-
-.start-text {
-    font-size: 12px;
-    letter-spacing: 0.8em;
-    color: rgba(255, 255, 255, 0.6);
-    animation: pulse 3s infinite;
-}
-
-@keyframes pulse {
-    0%, 100% { opacity: 0.4; }
-    50% { opacity: 0.9; }
-}
-
-.freq-readout {
-    position: absolute;
-    right: 40px;
-    bottom: 40px;
-    font-size: 9px;
-    color: rgba(255, 255, 255, 0.15);
-    text-align: right;
-    line-height: 1.8;
-    letter-spacing: 0.1em;
-}

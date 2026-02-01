@@ -31,6 +31,11 @@ let activeAudioSources = [];
 // Timing tracking for end-to-end latency
 let userSpeechEndTime = null;
 let hasMeasuredThisTurn = false;
+let speechProbDropTime = null;  // When VAD prob first drops below threshold
+let isSpeechActive = false;     // Whether VAD thinks we're in speech
+let speechEndSentTime = null;   // When speech_end WS message sent
+let newTurnReceivedTime = null; // When new_turn received from server
+let firstPlayAudioCallTime = null; // When playAudio() first called this turn
 
 // Speculative buffer + gate (frontend gate pattern)
 let speculativeBuffer = [];
@@ -53,6 +58,10 @@ function handleUserSpeechStart() {
     userSpeechEndTime = null;
     hasMeasuredThisTurn = false;
     firstAudioReceivedTime = null;
+    speechProbDropTime = null;
+    speechEndSentTime = null;
+    newTurnReceivedTime = null;
+    firstPlayAudioCallTime = null;
 
     // Stop currently playing audio
     stopAllAudio();
@@ -81,23 +90,23 @@ function stopAllAudio() {
     console.log('[Audio] All audio stopped and schedule cleared');
 }
 
-// --- Click handlers for visualizer overlays ---
-
-document.getElementById('start-overlay').addEventListener('click', function() {
-    this.classList.add('hidden');
-    startCall();
-});
+// --- Click handler for main button (single control for start/stop) ---
 
 document.getElementById('main-status').addEventListener('click', function() {
     if (isConnected) {
         endCall();
-    } else if (!document.getElementById('start-overlay').classList.contains('hidden')) {
-        document.getElementById('start-overlay').click();
+    } else if (!audioContext) {
+        // Guard: audioContext exists while connecting but before isConnected is set
+        startCall();
     }
 });
 
 async function startCall() {
     try {
+        // Immediate UI feedback
+        document.getElementById('main-status').textContent = 'CONNECTING';
+        document.getElementById('connection-status').textContent = 'CONNECTING';
+
         // Initialize audio context at native sample rate
         audioContext = new (window.AudioContext || window.webkitAudioContext)();
         console.log('[Audio] Context sample rate:', audioContext.sampleRate);
@@ -118,12 +127,20 @@ async function startCall() {
             vadInstance = await vad.MicVAD.new({
                 stream: mediaStream,
                 onSpeechStart: () => {
+                    isSpeechActive = true;
+                    speechProbDropTime = null;
                     console.log('[VAD] User started speaking — interrupt');
                     handleUserSpeechStart();
                 },
                 onSpeechEnd: (audio) => {
                     userSpeechEndTime = Date.now();
+                    isSpeechActive = false;
                     hasMeasuredThisTurn = false;
+
+                    const vadOverhead = speechProbDropTime ? (userSpeechEndTime - speechProbDropTime) : null;
+                    console.log(`[TIMING] ──────── TURN TIMING ────────`);
+                    console.log(`[TIMING] 🔴 onSpeechEnd fired` +
+                        (vadOverhead !== null ? ` (${vadOverhead}ms after silence first detected)` : ' (no silence tracking)'));
 
                     // Open the gate — play buffered audio immediately
                     gateOpen = true;
@@ -140,12 +157,24 @@ async function startCall() {
                     // Tell server the user is done
                     if (ws && ws.readyState === WebSocket.OPEN) {
                         ws.send(JSON.stringify({ type: 'speech_end' }));
+                        speechEndSentTime = Date.now();
+                        console.log(`[TIMING] 📤 speech_end sent to server`);
                     }
-                    console.log('[VAD] Speech ended, gate opened, flushed ' + bufferedCount + ' buffered chunks');
+                    console.log('[VAD] Gate opened, flushed ' + bufferedCount + ' buffered chunks');
+                },
+                onFrameProcessed: (probs) => {
+                    if (isSpeechActive && probs.isSpeech < 0.45 && !speechProbDropTime) {
+                        speechProbDropTime = Date.now();
+                        console.log(`[TIMING] 🟡 VAD silence detected (prob: ${probs.isSpeech.toFixed(3)}) — redemption countdown starts`);
+                    }
+                    if (isSpeechActive && probs.isSpeech >= 0.45 && speechProbDropTime) {
+                        speechProbDropTime = null;
+                    }
                 },
                 positiveSpeechThreshold: 0.45,
-                minSpeechFrames: 2,
-                redemptionFrames: 5,
+                negativeSpeechThreshold: 0.30,
+                redemptionMs: 300,
+                minSpeechMs: 250,
                 onnxWASMBasePath: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/',
                 baseAssetPath: 'https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.30/dist/'
             });
@@ -193,6 +222,11 @@ async function startCall() {
             // Trigger boot animation
             vizBoot();
 
+            // Log audio output latency
+            const baseLat = audioContext.baseLatency || 0;
+            const outLat = audioContext.outputLatency || 0;
+            console.log(`[Audio] Output latency — baseLatency: ${(baseLat * 1000).toFixed(1)}ms, outputLatency: ${(outLat * 1000).toFixed(1)}ms, total: ${((baseLat + outLat) * 1000).toFixed(1)}ms`);
+
             // Start sending audio to server
             startAudioCapture();
 
@@ -209,6 +243,9 @@ async function startCall() {
                 // Track when first audio chunk arrives
                 if (!firstAudioReceivedTime) {
                     firstAudioReceivedTime = Date.now();
+                    if (userSpeechEndTime) {
+                        console.log(`[TIMING] 📥 First audio binary: ${event.data.byteLength} bytes (+${firstAudioReceivedTime - userSpeechEndTime}ms from onSpeechEnd)`);
+                    }
                 }
                 // Audio from TTS — gate controls play vs buffer
                 if (gateOpen) {
@@ -221,8 +258,13 @@ async function startCall() {
                     const data = JSON.parse(event.data);
 
                     if (data.type === 'new_turn') {
+                        newTurnReceivedTime = Date.now();
+                        if (userSpeechEndTime) {
+                            console.log(`[TIMING] 📥 new_turn received (+${newTurnReceivedTime - userSpeechEndTime}ms from onSpeechEnd)`);
+                        }
                         speculativeBuffer = [];
                         firstAudioReceivedTime = null;
+                        firstPlayAudioCallTime = null;
                         if (gateOpen) {
                             stopAllAudio();
                             // After stopping stale audio, go idle
@@ -249,11 +291,21 @@ async function startCall() {
 
         ws.onclose = () => {
             console.log('[WS] Closed');
+            // Only trigger endCall if not already ending (user-initiated close
+            // nulls onclose before calling ws.close, so this only fires for
+            // server-initiated disconnects)
             endCall();
         };
 
     } catch (error) {
         console.error('Failed to start call:', error);
+        // Reset UI on failure
+        document.getElementById('main-status').textContent = 'INITIATE_CONNECTION';
+        document.getElementById('connection-status').textContent = 'OFFLINE';
+        if (audioContext) {
+            audioContext.close();
+            audioContext = null;
+        }
     }
 }
 
@@ -296,6 +348,10 @@ function startAudioCapture() {
 }
 
 function playAudio(arrayBuffer) {
+    const isFirstChunk = !firstPlayAudioCallTime;
+    const playStart = Date.now();
+    if (isFirstChunk) firstPlayAudioCallTime = playStart;
+
     // Convert Int16 PCM to Float32 for Web Audio API
     const int16Array = new Int16Array(arrayBuffer);
     const float32Array = new Float32Array(int16Array.length);
@@ -304,31 +360,49 @@ function playAudio(arrayBuffer) {
         float32Array[i] = int16Array[i] / (int16Array[i] < 0 ? 0x8000 : 0x7FFF);
     }
 
+    const conversionDone = Date.now();
+
     // Create audio buffer at TTS sample rate (24kHz)
     const audioBuffer = audioContext.createBuffer(1, float32Array.length, 24000);
     audioBuffer.getChannelData(0).set(float32Array);
+
+    const bufferDone = Date.now();
 
     // Set state to AI (cyan) when playing TTS
     currentState = 'ai';
     targetAmplitude = 0.5;
 
-    // Measure end-to-end latency (first chunk of each turn)
-    if (!hasMeasuredThisTurn && userSpeechEndTime && firstAudioReceivedTime) {
-        const gateOpenToAudio = Math.max(0, firstAudioReceivedTime - userSpeechEndTime);
-
-        if (firstAudioReceivedTime < userSpeechEndTime) {
-            const preBufferedBy = userSpeechEndTime - firstAudioReceivedTime;
-            console.log(`[TIMING] Audio was pre-buffered ${preBufferedBy}ms before gate opened. Instant playback.`);
-        } else {
-            console.log(`[TIMING] Gate opened → first audio arrived: ${gateOpenToAudio}ms`);
-        }
-
-        hasMeasuredThisTurn = true;
-    }
-
     // Calculate precise start time for gapless playback
     const now = audioContext.currentTime;
     const startTime = Math.max(now, nextScheduledTime);
+
+    // Detailed timing summary for first chunk only
+    if (isFirstChunk && userSpeechEndTime) {
+        const baseLatency = audioContext.baseLatency || 0;
+        const outputLatency = audioContext.outputLatency || 0;
+        const audioOutputMs = Math.round((baseLatency + outputLatency) * 1000);
+        const scheduleDelay = Math.round((startTime - now) * 1000);
+        const vadOverhead = (speechProbDropTime && speechProbDropTime < userSpeechEndTime)
+            ? userSpeechEndTime - speechProbDropTime : 0;
+        const networkAndBackend = firstAudioReceivedTime ? firstAudioReceivedTime - userSpeechEndTime : 0;
+        const audioProcessing = bufferDone - playStart;
+        const totalFromSpeechEnd = bufferDone - userSpeechEndTime;
+
+        console.log(`[TIMING] 🔊 First chunk: ${arrayBuffer.byteLength} bytes (${Math.round(audioBuffer.duration * 1000)}ms audio)`);
+        console.log(`[TIMING]    PCM→Float32: ${conversionDone - playStart}ms | Buffer create: ${bufferDone - conversionDone}ms`);
+        console.log(`[TIMING]    Schedule: delay=${scheduleDelay}ms from now`);
+        console.log(`[TIMING] ─── LATENCY SUMMARY ───`);
+        console.log(`[TIMING]  VAD redemption overhead:  ${vadOverhead}ms`);
+        console.log(`[TIMING]  Network + backend:        ${networkAndBackend}ms`);
+        console.log(`[TIMING]  Audio processing:         ${audioProcessing}ms`);
+        console.log(`[TIMING]  Audio output latency:     ~${audioOutputMs}ms`);
+        console.log(`[TIMING]  Schedule delay:           ${scheduleDelay}ms`);
+        console.log(`[TIMING]  ──────────────────────────`);
+        console.log(`[TIMING]  MEASURED (speechEnd→now): ${totalFromSpeechEnd}ms`);
+        console.log(`[TIMING]  EST. PERCEIVED TOTAL:     ~${totalFromSpeechEnd + vadOverhead + audioOutputMs + scheduleDelay}ms`);
+        console.log(`[TIMING]  ──────────────────────────`);
+        hasMeasuredThisTurn = true;
+    }
 
     // Create and schedule source — route through AI analyser
     const source = audioContext.createBufferSource();
@@ -362,13 +436,22 @@ function playAudio(arrayBuffer) {
     };
 }
 
+let isEndingCall = false;
+
 async function endCall() {
+    if (isEndingCall) return;
+    isEndingCall = true;
+
     if (keepaliveInterval) {
         clearInterval(keepaliveInterval);
         keepaliveInterval = null;
     }
 
+    // Stop audio playback BEFORE closing context (sources need a live context)
+    stopAllAudio();
+
     if (ws) {
+        ws.onclose = null; // Prevent ws.onclose from re-triggering endCall
         ws.close();
         ws = null;
     }
@@ -395,7 +478,6 @@ async function endCall() {
         audioContext = null;
     }
 
-    stopAllAudio();
     speculativeBuffer = [];
     gateOpen = false;
     isPlaying = false;
@@ -407,4 +489,6 @@ async function endCall() {
 
     // Trigger visualizer shutdown animation
     vizShutdown();
+
+    isEndingCall = false;
 }

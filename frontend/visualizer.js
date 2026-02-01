@@ -56,7 +56,6 @@ function vizBoot() {
     targetAmplitude = 0.1;
 
     document.getElementById('main-status').textContent = 'TERMINATE_LINK';
-    document.getElementById('ch').textContent = 'MONO';
     updateUI();
     console.log('[VIZ] Boot triggered');
 }
@@ -65,22 +64,15 @@ function vizShutdown() {
     isShuttingDown = true;
     currentState = 'idle';
     targetAmplitude = 0;
-    document.getElementById('main-status').textContent = 'LINK_TERMINATED';
-    document.getElementById('ch').textContent = 'NULL';
+    document.getElementById('main-status').textContent = 'INITIATE_CONNECTION';
 
-    // Clean up analyser refs (app.js owns the nodes, we just drop our refs)
+    // Null analysers (stop fetching new data) but keep frequencyData
+    // so getWaveform uses the frozen snapshot for a smooth fade-out
     micAnalyser = null;
     aiAnalyser = null;
-    frequencyData = null;
 
+    updateUI();
     console.log('[VIZ] Shutdown triggered');
-
-    setTimeout(() => {
-        if (!vizConnected) {
-            document.getElementById('main-status').textContent = 'ESTABLISH_LINK';
-            document.getElementById('start-overlay').classList.remove('hidden');
-        }
-    }, 1000);
 }
 
 function vizSetAnalysers(mic, ai) {
@@ -125,11 +117,9 @@ function fetchFrequencyData() {
 }
 
 function getWaveform(x, z, t) {
-    if (currentState === 'standby' || bootProgress < 1) return 0;
+    if (currentState === 'standby') return 0;
 
-    const activeAnalyser = (currentState === 'ai') ? aiAnalyser : micAnalyser;
-
-    if (frequencyData && activeAnalyser) {
+    if (frequencyData) {
 
         // FORMANT RANGE mapping: 300-3500 Hz
         // With 512 FFT at 48kHz: 256 bins, ~94 Hz per bin
@@ -144,14 +134,14 @@ function getWaveform(x, z, t) {
         const gainGradient = 0.6 + ((binIndex - 3) / 34) * 0.9;
         freqAmplitude = Math.min(freqAmplitude * gainGradient, 1.0);
 
-        const amplitudeWithFloor = Math.max(freqAmplitude, 0.15);
+        const amplitudeWithFloor = isShuttingDown ? freqAmplitude : Math.max(freqAmplitude, 0.15);
 
         const w1 = Math.sin(x * 0.012 + t * 0.162 + z * 0.004);
         const w2 = Math.sin(x * 0.012 * 2.3 + t * 0.24) * 0.3;
         const noise = (Math.random() - 0.5) * 0.13 * amplitudeWithFloor;
 
         const wave = w1 + w2 + noise;
-        return amplitudeWithFloor * 370 * wave;
+        return amplitudeWithFloor * 370 * wave * bootProgress;
     }
 
     // Fallback: synthetic waves (idle with no analyser data)
@@ -171,7 +161,7 @@ function getWaveform(x, z, t) {
     const w2 = Math.sin(x * freq * 2.3 + t * 0.15) * 0.3;
     const noise = (Math.random() - 0.5) * chaos * currentAmplitude;
 
-    return (w1 + w2 + noise) * waveHeight;
+    return (w1 + w2 + noise) * waveHeight * bootProgress;
 }
 
 // --- Colors ---
@@ -198,7 +188,7 @@ function getStateColor(intensity, z) {
     const b = Math.round(displayColor[2]);
 
     const depthFade = 1 - (z / 3000);
-    const alpha = (0.1 + intensity * 0.6) * depthFade * (isShuttingDown ? (1-bootProgress) : bootProgress);
+    const alpha = (0.1 + intensity * 0.6) * depthFade * bootProgress;
 
     return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
@@ -225,17 +215,23 @@ function drawSpectrogram(timestamp = 0) {
     ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
     ctx.fillRect(0, 0, width, height);
 
-    // Boot sequence
+    // State-driven rendering (no boot scan line — just fade in/out via bootProgress)
     if (vizConnected && bootProgress < 1) {
-        bootProgress += 0.03 * timeIncrement;
-        drawBootSequence();
+        bootProgress = Math.min(bootProgress + 0.03 * timeIncrement, 1);
+        drawActiveSpectrogram();
     } else if (isShuttingDown) {
-        bootProgress -= 0.02 * timeIncrement;
+        bootProgress = Math.max(bootProgress - 0.02 * timeIncrement, 0);
+        // Decay frozen frequency data so waves actually flatten
+        if (frequencyData) {
+            for (let i = 0; i < frequencyData.length; i++) {
+                frequencyData[i] = Math.floor(frequencyData[i] * 0.92);
+            }
+        }
         if (bootProgress <= 0) {
-            bootProgress = 0;
             isShuttingDown = false;
             vizConnected = false;
             currentState = 'standby';
+            frequencyData = null;
         }
         drawActiveSpectrogram();
     } else if (vizConnected) {
@@ -250,46 +246,35 @@ function drawSpectrogram(timestamp = 0) {
     // Smooth color transition
     updateDisplayColor(timeIncrement);
 
-    // Update UI readouts when connected
-    if (vizConnected) {
-        updateUI();
-    }
+    updateUI();
 
     requestAnimationFrame(drawSpectrogram);
 }
 
 function drawStandby() {
-    const y = height * 0.8 + Math.sin(time * 0.03) * 5;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
-    ctx.stroke();
-}
+    // Draw faint flat lines in the same layout as the active spectrogram
+    const numLines = 50;
+    const depth = 3000;
+    const yBase = height * 0.75;
 
-function drawBootSequence() {
-    const scanY = height * 0.3 + (bootProgress * height * 0.5);
+    for (let i = 0; i < numLines; i++) {
+        const z = Math.pow(i / numLines, 2) * depth;
+        if (z < 10) continue;
 
-    ctx.strokeStyle = `rgba(255, 255, 255, ${bootProgress})`;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(0, scanY);
-    ctx.lineTo(width, scanY);
-    ctx.stroke();
+        const projected = project3D(width / 2, yBase, z);
+        const depthFade = 1 - (z / depth);
 
-    ctx.shadowBlur = 20;
-    ctx.shadowColor = 'rgba(255,255,255,0.5)';
-    ctx.stroke();
-    ctx.shadowBlur = 0;
-
-    if (bootProgress > 0.3) {
-        drawActiveSpectrogram(true);
+        ctx.strokeStyle = `rgba(255, 255, 255, ${0.12 * depthFade})`;
+        ctx.lineWidth = 0.5;
+        ctx.beginPath();
+        ctx.moveTo(0, projected.y);
+        ctx.lineTo(width, projected.y);
+        ctx.stroke();
     }
 }
 
-function drawActiveSpectrogram(duringBoot = false) {
-    const numLines = duringBoot ? Math.floor((bootProgress - 0.3) * 50) : 50;
+function drawActiveSpectrogram() {
+    const numLines = bootProgress < 1 ? Math.max(1, Math.floor(bootProgress * 50)) : 50;
     const depth = 3000;
 
     for (let i = 0; i < numLines; i++) {
@@ -326,7 +311,7 @@ function drawActiveSpectrogram(duringBoot = false) {
 
         const intensity = currentAmplitude;
         ctx.strokeStyle = getStateColor(intensity, z);
-        ctx.lineWidth = (1.5 * (1 - z/depth) + 0.5) * (isShuttingDown ? bootProgress : 1);
+        ctx.lineWidth = (1.5 * (1 - z/depth) + 0.5) * bootProgress;
         ctx.stroke();
 
         // Vertical striations
@@ -353,13 +338,16 @@ function drawActiveSpectrogram(duringBoot = false) {
 
 function updateUI() {
     const stateText = document.getElementById('state-text');
-    const modeText = document.getElementById('mode');
     const connText = document.getElementById('connection-status');
 
-    if (!vizConnected) {
-        stateText.classList.remove('visible');
-        modeText.textContent = 'STANDBY';
-        connText.textContent = 'OFFLINE';
+    if (!vizConnected || isShuttingDown) {
+        stateText.textContent = 'SILENCE';
+        stateText.style.color = 'rgba(255,255,255,0.25)';
+        stateText.classList.add('visible');
+        // Don't overwrite CONNECTING during connection setup
+        if (connText.textContent !== 'CONNECTING') {
+            connText.textContent = 'OFFLINE';
+        }
         return;
     }
 
@@ -368,25 +356,13 @@ function updateUI() {
 
     if (currentState === 'idle') {
         stateText.textContent = 'SILENCE';
-        stateText.style.color = 'rgba(255,255,255,0.2)';
-        modeText.textContent = 'IDLE';
+        stateText.style.color = 'rgba(255,255,255,0.25)';
     } else if (currentState === 'human') {
         stateText.textContent = 'HUMAN_TRANSMITTING';
-        stateText.style.color = 'rgba(255,80,60,0.6)';
-        modeText.textContent = 'RECV_HUMAN';
+        stateText.style.color = 'rgba(255,80,60,0.7)';
     } else {
         stateText.textContent = 'AI_TRANSMITTING';
-        stateText.style.color = 'rgba(60,200,255,0.6)';
-        modeText.textContent = 'RECV_AI';
-    }
-
-    // Freq readout (driven by analyser data when available)
-    if (currentState === 'human') {
-        document.getElementById('hz').textContent = (85 + Math.random() * 255).toFixed(0).padStart(5, '0');
-        document.getElementById('db').textContent = '-' + (Math.random() * 20 + 5).toFixed(1);
-    } else if (currentState === 'ai') {
-        document.getElementById('hz').textContent = (400 + Math.random() * 400).toFixed(0).padStart(5, '0');
-        document.getElementById('db').textContent = '-' + (Math.random() * 15 + 10).toFixed(1);
+        stateText.style.color = 'rgba(60,200,255,0.7)';
     }
 }
 
