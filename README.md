@@ -185,12 +185,83 @@ relay/
 └── README.md
 ```
 
+## TTS Provider Benchmarks (2026-02-01)
+
+Comprehensive TTFA (time-to-first-audio) benchmarks comparing Cartesia Sonic 3, Cartesia Sonic Turbo, Inworld TTS-1.5 Mini, and Inworld TTS-1.5 Max. Tested from multiple locations via Cloudflare Workers with persistent WebSocket connections.
+
+### Raw TTFA — full sentence, single shot (no streaming overhead)
+
+| Pct | Cartesia Sonic 3, CF EU (prod, 120 samples) | Cartesia Sonic Turbo, CF US (EWR) | Cartesia Sonic Turbo, CF EU (FRA) | Inworld Mini, CF US (EWR) | Inworld Mini, CF EU (FRA/TBS) |
+|-----|----:|----:|----:|----:|----:|
+| Min | 182ms | 102ms | 134ms | 87ms | 168ms |
+| P25 | 284ms | 105ms | 136ms | 95ms | 169ms |
+| Med | 303ms | 113ms | 139ms | 109ms | 181ms |
+| P90 | 464ms | 146ms | 170ms | 152ms | 228ms |
+| Max | 780ms | 193ms | 173ms | 183ms | 274ms |
+
+### Token-by-token streaming overhead (simulating 400 TPS LLM output)
+
+Sending 4-char chunks every 3ms with `continue: true` (Cartesia) or buffered `send_text` + `flush_context` (Inworld).
+
+| Phrase length | Cartesia Sonic 3 full | Cartesia stream | Overhead | Inworld Mini full | Inworld stream | Overhead |
+|--------------|----:|----:|----:|----:|----:|----:|
+| ~240 chars | 237ms | 356ms | +119ms | 319ms | 488ms | +169ms |
+| ~270 chars | 247ms | 382ms | +135ms | 295ms | 589ms | +294ms |
+| ~280 chars | 254ms | 472ms | +218ms | 303ms | 550ms | +247ms |
+| ~330 chars | 240ms | 392ms | +152ms | 297ms | 575ms | +278ms |
+
+**Both providers suffer 100-300ms overhead from token-by-token streaming.** The TTS engine buffers internally before it has enough text to start synthesis.
+
+### Key finding: don't stream into TTS
+
+Groq llama-3.3-70b at 400 TPS generates a typical 30-50 token response in ~75-125ms after TTFT. Total LLM latency (TTFT + generation) is 200-400ms depending on input context.
+
+| Strategy | LLM time | TTS time | Total |
+|----------|----:|----:|----:|
+| Stream token-by-token (current) | ~150ms TTFT | ~400ms (with streaming overhead) | **~550ms** |
+| Wait for full response, send as one shot | ~260ms total | ~130ms (full sentence, no overhead) | **~390ms** |
+
+**Waiting for the full LLM response is ~160ms faster** because streaming overhead exceeds the time saved by overlapping. This only works because Groq is fast enough (~400 TPS) that the full response arrives quickly.
+
+### Pricing comparison
+
+| Provider | Cost/min | Cost ratio |
+|----------|---------|-----------|
+| Cartesia (Sonic 3 or Turbo) | $0.036/min | 7.2x |
+| Inworld TTS-1.5 Max | $0.010/min | 2x |
+| Inworld TTS-1.5 Mini | $0.005/min | 1x (baseline) |
+
+Inworld Mini is **7x cheaper** than Cartesia at comparable quality and latency.
+
+### Decisions
+
+1. **Switch TTS from Cartesia to Inworld TTS-1.5 Mini** — 7x cheaper, similar latency, good voice quality. Keep Cartesia as a fallback option in code.
+2. **Stop streaming token-by-token into TTS** — Wait for full Groq response, send as single shot. Saves ~160ms by avoiding TTS internal buffering overhead.
+3. **Ensure CF Worker/DO is actually in EU** — The `weur` placement hint is not always honored. From Tbilisi, `request.cf.colo` showed `TBS`, meaning the DO may run locally rather than in Western Europe. This adds significant latency when hitting US-based APIs. Verify placement with `request.cf.colo` logging.
+4. **Consider Llama 4 on Groq** — Llama 3.3-70b TTFT scales with input tokens (~150ms at 1.5k tokens, ~300ms at 2.5k tokens). Llama 4 may be faster. Evaluate.
+5. **Both providers are fast from US** — From EWR (Newark): Cartesia Sonic Turbo 113ms, Inworld Mini 109ms. Essentially identical. EU is ~20-60ms slower for both.
+
+### CF Worker placement issue
+
+Cloudflare Smart Placement with `hint = "weur"` is supposed to run the Worker near Western Europe. In practice, requests from Georgia often show `colo: TBS` (Tbilisi), suggesting the Worker may execute locally rather than forwarding to `weur`. This means every API call (Groq, TTS) traverses Georgia → EU → API → EU → Georgia instead of running directly in EU.
+
+This is likely a significant contributor to the elevated production latencies vs benchmarks. The production median TTS TTFA of 303ms (Cartesia) includes ~170ms of streaming overhead plus potential extra hops from TBS placement.
+
+### Test infrastructure
+
+Benchmark workers deployed during testing (can be deleted):
+- `inworld-ttfa-test.chris-nagy.workers.dev` — EU worker (weur hint)
+- `inworld-ttfa-test-us.chris-nagy.workers.dev` — US worker (enam hint)
+
+Local test scripts in `/tmp/inworld-test/`. Audio samples in `samples/` (20 Inworld Mini voice samples).
+
 ## Documentation
 
 - [Implementation Plan](./implementation-plan.md) - Full technical details
 - [Context](./CONTEXT.md) - Migration from speakeasy prototype
 - [Pipecat Docs](https://docs.pipecat.ai/client/js/introduction)
 - [Cartesia API](https://docs.cartesia.ai/)
+- [Inworld TTS API](https://docs.inworld.ai/)
 - [Groq API](https://console.groq.com/docs)
 - [Cloudflare DOs](https://developers.cloudflare.com/durable-objects/)
 
