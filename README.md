@@ -1,8 +1,6 @@
 # Relay
 
-**Sub-500ms latency voice AI agent** built on Cloudflare edge infrastructure.
-
-Target latency: 400-470ms end-to-end (from user stops speaking → AI audio starts playing)
+**Low-latency voice AI** built on Cloudflare edge infrastructure.
 
 ## Architecture
 

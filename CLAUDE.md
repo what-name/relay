@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What We're Building
 
-**Relay**: A sub-500ms latency voice AI agent. Goal is 400-470ms end-to-end from when user stops speaking to when AI audio starts playing.
+**Relay**: Low-latency voice AI. Target is 400-470ms end-to-end from when user stops speaking to when AI audio starts playing.
 
 This is an MVP - **every millisecond counts**. We're optimizing for speed over features.
 
