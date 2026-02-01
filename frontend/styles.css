@@ -91,6 +91,7 @@ canvas {
     bottom: 140px;
     font-size: 14px;
     font-weight: 700;
+    white-space: nowrap;
     color: rgba(80, 220, 160, 0.7);
     border-color: rgba(80, 220, 160, 0.3);
     border-width: 2px;
@@ -143,5 +144,28 @@ canvas {
 
 .state-indicator.visible {
     opacity: 1;
+}
+
+@media (max-width: 600px) {
+    .demo-notice {
+        top: 10px;
+        font-size: 8px;
+        letter-spacing: 0.2em;
+    }
+
+    .corner-l, .corner-r {
+        top: 50px;
+        font-size: 11px;
+        letter-spacing: 0.2em;
+    }
+
+    .corner-l { left: 20px; }
+    .corner-r { right: 20px; }
+
+    .status.pre-call {
+        letter-spacing: 0.3em;
+        padding: 14px 28px;
+        font-size: 13px;
+    }
 }
 
