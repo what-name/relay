@@ -88,7 +88,7 @@ Key findings (2026-02-01):
 - **2x variance between off-peak and peak hours** on both Groq and Cartesia
 - Cartesia's advertised 40ms TTFA is server-side only; real-world from EU is 155-309ms
 - TLS connection reuse is working correctly; overhead is pure network RTT
-- `api.cartesia.ai` routes to US by default; `api-eu.cartesia.ai` confirmed to exist and is faster from EU
+- `api.cartesia.ai` routes to nearest DC by default.
 - Groq dashboard shows 56-125ms server-side TTFT; DO adds ~40-70ms network RTT
 
 ## Geo-Routing

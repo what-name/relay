@@ -104,7 +104,9 @@ document.getElementById('main-status').addEventListener('click', function() {
 async function startCall() {
     try {
         // Immediate UI feedback
-        document.getElementById('main-status').textContent = 'CONNECTING';
+        const statusEl = document.getElementById('main-status');
+        statusEl.textContent = 'CONNECTING';
+        statusEl.classList.remove('pre-call');
         document.getElementById('connection-status').textContent = 'CONNECTING';
 
         // Initialize audio context at native sample rate
@@ -300,7 +302,9 @@ async function startCall() {
     } catch (error) {
         console.error('Failed to start call:', error);
         // Reset UI on failure
-        document.getElementById('main-status').textContent = 'INITIATE_CONNECTION';
+        const statusEl2 = document.getElementById('main-status');
+        statusEl2.textContent = 'START CALL';
+        statusEl2.classList.add('pre-call');
         document.getElementById('connection-status').textContent = 'OFFLINE';
         if (audioContext) {
             audioContext.close();

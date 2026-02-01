@@ -55,7 +55,9 @@ function vizBoot() {
     currentState = 'idle';
     targetAmplitude = 0.1;
 
-    document.getElementById('main-status').textContent = 'TERMINATE_LINK';
+    const statusEl = document.getElementById('main-status');
+    statusEl.textContent = 'END CALL';
+    statusEl.classList.add('in-call');
     updateUI();
     console.log('[VIZ] Boot triggered');
 }
@@ -64,7 +66,10 @@ function vizShutdown() {
     isShuttingDown = true;
     currentState = 'idle';
     targetAmplitude = 0;
-    document.getElementById('main-status').textContent = 'INITIATE_CONNECTION';
+    const shutdownEl = document.getElementById('main-status');
+    shutdownEl.textContent = 'START CALL';
+    shutdownEl.classList.remove('in-call');
+    shutdownEl.classList.add('pre-call');
 
     // Null analysers (stop fetching new data) but keep frequencyData
     // so getWaveform uses the frozen snapshot for a smooth fade-out
