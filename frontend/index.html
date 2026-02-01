@@ -1,25 +1,47 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Relay - Voice AI</title>
-  <link rel="stylesheet" href="styles.css">
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Relay</title>
+    <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div class="container">
-    <h1>Relay</h1>
-    <div class="subtitle">Sub-500ms Voice AI Agent</div>
-    <button id="call-button">Start Call</button>
-    <div id="status">Ready</div>
-    <div class="transcripts" id="transcripts" style="display:none;"></div>
-    <div class="metrics" id="metrics"></div>
-  </div>
 
-  <!-- Load VAD dependencies from CDN -->
-  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/ort.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.30/dist/bundle.min.js"></script>
+    <canvas id="spectrogram"></canvas>
+    <div class="scanlines"></div>
+    <div class="vignette-subtle"></div>
 
-  <script src="app.js"></script>
+    <div class="ui-layer">
+        <div class="corner-l">RELAY_V1</div>
+        <div class="corner-r" id="connection-status">OFFLINE</div>
+
+        <div class="state-indicator" id="state-text">LISTENING</div>
+
+        <div class="status" id="main-status">
+            ESTABLISH_LINK
+        </div>
+
+        <div class="freq-readout">
+            <div>HZ | <span id="hz">00000</span></div>
+            <div>DB | <span id="db">-INF</span></div>
+            <div>CH | <span id="ch">NULL</span></div>
+            <div>MODE | <span id="mode">STANDBY</span></div>
+        </div>
+    </div>
+
+    <div class="start-overlay" id="start-overlay">
+        <div class="start-text">INITIATE_CONNECTION</div>
+    </div>
+
+    <!-- VAD dependencies -->
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/ort.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.30/dist/bundle.min.js"></script>
+
+    <!-- Visualizer first (owns canvas + render loop), then app (owns voice session) -->
+    <script src="visualizer.js"></script>
+    <script src="app.js"></script>
+
 </body>
 </html>

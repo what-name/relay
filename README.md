@@ -8,8 +8,8 @@ Target latency: 400-470ms end-to-end (from user stops speaking → AI audio star
 
 - **Hosting**: Cloudflare Durable Objects (global edge, stateful WebSocket)
 - **STT**: Cartesia Ink (Whisper) ~150ms
-- **LLM**: Groq llama-3.3-70b-versatile ~200-300ms TTFT
-- **TTS**: Cartesia Sonic 3 ~40ms TTFA
+- **LLM**: Groq llama-3.3-70b-versatile (server-side TTFT: 56-125ms)
+- **TTS**: Cartesia Sonic 3 (server-side TTFA: ~40ms, real-world from EU: 150-310ms)
 - **Frontend**: Vanilla JavaScript (Web Audio API)
 
 ## Prerequisites
@@ -72,6 +72,25 @@ Browser (Speaker) ← CF Worker ← Durable Object
 - TTS TTFA: 40ms
 - **Total: ~430ms** ✅
 
+## Measured Latency (Production, DO in Western Europe)
+
+Measured from deployed Durable Object (`weur`) via `wrangler tail`. All times are pipeline-internal (DO-measured), not user-perceived.
+
+| Metric | Off-peak (7am UTC) | Peak (7pm UTC) | Notes |
+|--------|-------------------|----------------|-------|
+| LLM TTFT (Groq) | 73-143ms, median ~91ms | 130-264ms, median ~198ms | Includes ~40-70ms network RTT to Groq |
+| TTS TTFA (Cartesia) | 149-192ms, median ~155ms | 270-340ms, median ~309ms | Cartesia's "40ms" is server-side only |
+| Sentence buffering | 0-87ms, median ~20ms | same | Waiting for clause boundary before TTS |
+| Backend buffering | 33-46ms, median ~36ms | same | Accumulating 150ms audio chunk |
+| **Full pipeline** | **268-355ms, median ~308ms** | **450-670ms, median ~540ms** | Start → first audio sent to client |
+
+Key findings (2026-02-01):
+- **2x variance between off-peak and peak hours** on both Groq and Cartesia
+- Cartesia's advertised 40ms TTFA is server-side only; real-world from EU is 155-309ms
+- TLS connection reuse is working correctly; overhead is pure network RTT
+- `api.cartesia.ai` routes to US by default; `api-eu.cartesia.ai` confirmed to exist and is faster from EU
+- Groq dashboard shows 56-125ms server-side TTFT; DO adds ~40-70ms network RTT
+
 ## Geo-Routing
 
 The Worker automatically pins Durable Objects near Groq/Cartesia datacenters based on user location:
@@ -81,7 +100,7 @@ The Worker automatically pins Durable Objects near Groq/Cartesia datacenters bas
 - **Australia** → `oc` (Oceania)
 - **Asia** → `wnam` (US West)
 
-This reduces DO ↔ API latency from 200-300ms to <10ms.
+Cartesia API endpoints are auto-selected per region (`api-eu.cartesia.ai` for EU, `api-us.cartesia.ai` for US). Discovered via Cartesia Discord — undocumented but confirmed working.
 
 ## Cost
 
@@ -119,8 +138,14 @@ Common issues:
 ```
 relay/
 ├── src/
-│   ├── worker.js          # Entry point (geo-routing + embedded frontend)
-│   └── voice-session.js   # Durable Object (WebSocket hub + LLM/TTS logic)
+│   ├── worker.js          # Entry point (geo-routing)
+│   ├── voice-session.js   # Durable Object (WebSocket hub + LLM/TTS logic)
+│   └── logger.js          # Structured logging
+├── frontend/
+│   ├── index.html         # Canvas layout + overlays
+│   ├── app.js             # Voice session + state wiring
+│   ├── visualizer.js      # 3D spectrogram rendering engine
+│   └── styles.css         # Dark theme + UI
 ├── wrangler.toml          # Cloudflare config
 ├── .dev.vars              # Local secrets (not committed)
 ├── .dev.vars.example      # Template

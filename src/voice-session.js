@@ -21,6 +21,7 @@ export class VoiceSession extends DurableObject {
 
     // Interrupt handling
     this.groqAbortController = null;
+    this.lastInterruptTime = null;
 
     // TTS chunk buffering for smooth playback
     this.ttsBuffer = new Uint8Array(0);
@@ -42,6 +43,9 @@ export class VoiceSession extends DurableObject {
     this.speechEndReceived = false;
     this.lastCompletedResponse = null;
     this.turnComplete = false;  // Prevents late STT is_final from triggering spurious pipelines
+
+    // Cartesia API host (set per-region in fetch() from worker location hint)
+    this.cartesiaHost = 'api.cartesia.ai';
 
     // Conversation state
     this.conversationHistory = [
@@ -65,7 +69,16 @@ export class VoiceSession extends DurableObject {
     this.ctx.acceptWebSocket(server);
     this.clientWs = server;
 
-    this.log.info('Client WebSocket accepted');
+    // Pick Cartesia region based on DO location
+    const locationHint = request.headers.get('X-DO-Location') || 'enam';
+    const cartesiaRegionMap = {
+      'weur': 'api-eu.cartesia.ai',
+      'enam': 'api-us.cartesia.ai',
+      'wnam': 'api-us.cartesia.ai',
+      'oc':   'api-us.cartesia.ai',
+    };
+    this.cartesiaHost = cartesiaRegionMap[locationHint] || 'api-us.cartesia.ai';
+    this.log.info('Cartesia endpoint selected', { locationHint, host: this.cartesiaHost });
 
     // Initialize Cartesia connections
     await this.initCartesiaConnections();
@@ -86,7 +99,7 @@ export class VoiceSession extends DurableObject {
       encoding: "pcm_s16le",
       sample_rate: "16000"
     });
-    const sttUrl = `wss://api.cartesia.ai/stt/websocket?${sttParams.toString()}`;
+    const sttUrl = `wss://${this.cartesiaHost}/stt/websocket?${sttParams.toString()}`;
     this.cartesiaSttWs = new WebSocket(sttUrl);
 
     this.cartesiaSttWs.addEventListener('open', () => {
@@ -161,7 +174,7 @@ export class VoiceSession extends DurableObject {
 
     // Initialize TTS WebSocket
     // TTS doesn't need initial config - config is sent with each generation request
-    const ttsUrl = `wss://api.cartesia.ai/tts/websocket?api_key=${this.env.CARTESIA_API_KEY}&cartesia_version=2024-06-10`;
+    const ttsUrl = `wss://${this.cartesiaHost}/tts/websocket?api_key=${this.env.CARTESIA_API_KEY}&cartesia_version=2024-06-10`;
     this.cartesiaTtsWs = new WebSocket(ttsUrl);
 
     this.cartesiaTtsWs.addEventListener('open', () => {
