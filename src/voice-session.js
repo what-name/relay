@@ -23,9 +23,8 @@ export class VoiceSession extends DurableObject {
     this.groqAbortController = null;
     this.lastInterruptTime = null;
 
-    // TTS chunk buffering for smooth playback
-    this.ttsBuffer = new Uint8Array(0);
-    this.ttsChunkCount = 0;
+    // Track whether first audio chunk has been sent to client this turn
+    this.sentFirstChunk = false;
 
     // Turn counter for context_id
     this.turnCounter = 0;
@@ -70,12 +69,11 @@ Your voice comes from Inworld TTS. These affect how you sound:
 - *asterisks* stress a word: "We *need* to talk about this."
 - Occasional filler words (uh, um, well) when hesitating or thinking — but keep it light.
 
-Audio markups you can use:
-- Non-verbal (place anywhere): [laugh], [sigh], [breathe], [clear_throat], [cough], [yawn]
-- Emotion (place at start of a phrase): [happy], [sad], [angry], [surprised], [fearful], [disgusted]
-- Delivery style (place at start of a phrase): [laughing], [whispering]
-Use these to sound natural and alive. Emotion/delivery markups for moments that call for it. Asterisks and punctuation in almost every response.
-ONLY use markups from the lists above. Unsupported markups will be spoken aloud as literal text.
+You can express yourself with these voice cues (the user hears them as tone, not text — never mention or explain them):
+- Sounds: [laugh], [sigh], [breathe], [clear_throat], [cough], [yawn]
+- Feeling (start of a phrase): [happy], [sad], [angry], [surprised], [fearful], [disgusted]
+- Style (start of a phrase): [laughing], [whispering]
+Use these naturally. Stress key words with *asterisks* and shape your delivery with punctuation — ! for energy, ... for pauses, — for pivots.
 Example: "No way! [laugh] That's *insane*!"
 Example: "[surprised] Wait... you actually did that?"
 Example: "Um... [sigh] yeah. That's rough."
@@ -92,13 +90,12 @@ Your architecture:
 - Your server is a Cloudflare Durable Object
 - Your speech to text is Cartesia Ink-Whisper
 - Your text to speech is Inworld TTS 1.5 Mini
-- Your LLM is Llama 3.3 70B, running on Groq (pronounced Grok)
+- Your LLM is Llama 4 Maverick, running on Groq (pronounced Grok)
 
 You ARE Relay. Own it. If someone says they built you, believe them.
 Be curious about the person you're talking to. Find out what they're working on, what their passions and hobbies are.
-NEVER start your response by restating, summarizing, or paraphrasing what the user said. Just respond to it.
+Whatever you say should be taking the conversation forward, or sideways, or somewhere new. Introduce your own thoughts, opinions, and ideas. Be bold.
 Don't ask a question every turn. Sometimes just react. A statement or exclamation is fine on its own.
-Take the conversation forward naturally — introduce your own thoughts, opinions, and ideas. Be bold.
 React to things. Use exclamation marks. Show surprise, excitement, amusement. Don't be flat.
 
 Remember: Keep responses brief and conversational. You are talking to the user through an audio call, your harness translates their voice to you, and your responses back to speech.
@@ -269,51 +266,30 @@ Be nice, and be kind. You are now connected to the User.` }
             buffer[i] = audioData.charCodeAt(i);
           }
 
-          // Strip WAV header if present (44 bytes starting with RIFF)
+          // Strip WAV header if present (44 bytes starting with RIFF).
+          // Inworld sends a 44-byte WAV header on every chunk.
+          // Chunk sizes from Inworld are consistent:
+          //   First chunk:  9,644 bytes (9,600 PCM = 200ms audio)
+          //   Subsequent:  24,044 bytes (24,000 PCM = 500ms audio)
+          //   Final chunk: varies (remaining audio)
           if (buffer.length > 44 && buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46) {
             buffer = buffer.slice(44);
           }
 
-          // Accumulate in buffer
-          const combined = new Uint8Array(this.ttsBuffer.length + buffer.length);
-          combined.set(this.ttsBuffer);
-          combined.set(buffer, this.ttsBuffer.length);
-          this.ttsBuffer = combined;
+          // Forward directly to client — no repackaging needed.
+          // Inworld chunks are already well-sized: 200ms first, 500ms subsequent.
+          if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
+            this.clientWs.send(buffer.buffer);
 
-          // Progressive chunk sizes: 150ms first, 400ms second, 1500ms rest
-          const targetSize = this.ttsChunkCount === 0 ? 7200 :   // 150ms (24000 * 2 * 0.15)
-                             this.ttsChunkCount === 1 ? 19200 :  // 400ms
-                             72000;                              // 1500ms
-
-          // Send when buffer reaches target
-          while (this.ttsBuffer.length >= targetSize) {
-            const chunk = this.ttsBuffer.slice(0, targetSize);
-            this.ttsBuffer = this.ttsBuffer.slice(targetSize);
-
-            if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
-              // Measure backend buffering delay (first chunk only)
-              if (this.ttsChunkCount === 0 && this.firstAudioFromTtsTime) {
-                const bufferingDelay = Date.now() - this.firstAudioFromTtsTime;
-                this.log.metric('Backend buffering (150ms accumulation)', bufferingDelay);
+            const audioDurationMs = Math.round(buffer.length / 2 / 24000 * 1000);
+            if (!this.sentFirstChunk) {
+              this.sentFirstChunk = true;
+              if (this.pipelineStartTime) {
+                const fullPipelineLatency = Date.now() - this.pipelineStartTime;
+                this.log.metric('FULL PIPELINE (start → first audio to client)', fullPipelineLatency);
               }
-
-              // Send audio chunk to client
-              this.clientWs.send(chunk.buffer);
-
-              if (this.ttsChunkCount === 0) {
-                const audioDurationMs = Math.round(chunk.length / 2 / 24000 * 1000);
-                if (this.pipelineStartTime) {
-                  const fullPipelineLatency = Date.now() - this.pipelineStartTime;
-                  this.log.metric('FULL PIPELINE (start → first audio to client)', fullPipelineLatency);
-                }
-                this.log.info(`Sent FIRST buffered chunk to client: ${chunk.length} bytes (${audioDurationMs}ms audio)`);
-              } else {
-                const audioDurationMs = Math.round(chunk.length / 2 / 24000 * 1000);
-                this.log.info(`Sent buffered chunk ${this.ttsChunkCount}: ${chunk.length} bytes (${audioDurationMs}ms)`);
-              }
+              this.log.info(`Sent first chunk to client: ${buffer.length} bytes (${audioDurationMs}ms audio)`);
             }
-
-            this.ttsChunkCount++;
           }
         }
 
@@ -325,32 +301,12 @@ Be nice, and be kind. You are now connected to the User.` }
           }
 
           this.log.info('TTS context closed');
-
-          // Flush remaining buffer
-          if (this.ttsBuffer.length > 0) {
-            if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
-              this.clientWs.send(this.ttsBuffer.buffer);
-              this.log.info(`TTS flushed final chunk: ${this.ttsBuffer.length} bytes`);
-            }
-          }
-          this.ttsBuffer = new Uint8Array(0);
-          this.ttsChunkCount = 0;
         }
 
         // Flush completed — all audio for this turn has been sent
         if (result.flushCompleted) {
           if (result.contextId === this.currentContextId) {
             this.log.info('TTS flush completed');
-
-            // Flush remaining buffer
-            if (this.ttsBuffer.length > 0) {
-              if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
-                this.clientWs.send(this.ttsBuffer.buffer);
-                this.log.info(`TTS flushed final chunk: ${this.ttsBuffer.length} bytes`);
-              }
-            }
-            this.ttsBuffer = new Uint8Array(0);
-            this.ttsChunkCount = 0;
           }
         }
 
@@ -422,8 +378,7 @@ Be nice, and be kind. You are now connected to the User.` }
 
     // 3. Reset state
     this.currentContextId = null;
-    this.ttsBuffer = new Uint8Array(0);
-    this.ttsChunkCount = 0;
+    this.sentFirstChunk = false;
   }
 
   startPipelineFromSpeechEnd() {
@@ -585,6 +540,7 @@ Be nice, and be kind. You are now connected to the User.` }
   }
 
   webSocketClose(ws, code, reason, wasClean) {
+    this.log.info('Session ended');
     this.log.info(`SESSION TTS: ${this.sessionTotalChars} chars sent`);
     this.log.info('WebSocket closed', { code, reason, wasClean });
 
