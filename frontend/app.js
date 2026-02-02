@@ -332,9 +332,9 @@ async function startCall() {
                         }
                         console.log('[WS] New turn — cleared speculative buffer' + (gateOpen ? ' + stopped audio' : ''));
                     } else if (data.type === 'transcript') {
-                        console.log('[WS] Transcript:', data.text);
+                        console.log('[WS] 🔵🎙️ Transcript:', data.text);
                     } else if (data.type === 'response') {
-                        console.log('[WS] Response:', data.text);
+                        console.log('[WS] 🤖🔊 Response:', data.text);
                     } else if (data.type === 'error') {
                         console.log('[WS] Error:', data.message);
                     }
