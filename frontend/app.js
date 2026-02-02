@@ -42,19 +42,41 @@ let speculativeBuffer = [];
 let gateOpen = false;
 let firstAudioReceivedTime = null;
 
+// Echo protection — mute-and-verify during AI playback
+let aiGainNode = null;
+let interruptDeferred = false;
+let deferredMuteTime = null;
+
 // Handle user speech start (interrupt) — close gate, clear buffer
 function handleUserSpeechStart() {
     if (!ws || !isConnected) return;
 
-    // Set visualizer state to human (red-orange)
+    // Echo protection: if AI is playing, mute output and defer the interrupt.
+    // After muting, echo stops immediately. If onSpeechEnd fires quickly
+    // (~330ms = silence detection + redemption), it was echo. If speech
+    // continues longer, it's a real user interrupt.
+    if (isPlaying && aiGainNode) {
+        console.log('[VAD] AI playing — muting output, deferring interrupt');
+        aiGainNode.gain.value = 0;
+        interruptDeferred = true;
+        deferredMuteTime = Date.now();
+        currentState = 'human';
+        targetAmplitude = 0.6;
+        return;
+    }
+
+    // Normal interrupt flow (AI not playing)
+    executeInterrupt();
+}
+
+// Execute a confirmed interrupt — stop audio, notify server
+function executeInterrupt() {
     currentState = 'human';
     targetAmplitude = 0.6;
 
-    // Close the gate — buffer incoming audio, don't play
     gateOpen = false;
     speculativeBuffer = [];
 
-    // Reset timing
     userSpeechEndTime = null;
     hasMeasuredThisTurn = false;
     firstAudioReceivedTime = null;
@@ -63,10 +85,8 @@ function handleUserSpeechStart() {
     newTurnReceivedTime = null;
     firstPlayAudioCallTime = null;
 
-    // Stop currently playing audio
     stopAllAudio();
 
-    // Tell server to cancel current pipeline
     ws.send(JSON.stringify({ type: 'interrupt' }));
     console.log('[Interrupt] Sent interrupt, gate closed, state → human');
 }
@@ -135,8 +155,41 @@ async function startCall() {
                     handleUserSpeechStart();
                 },
                 onSpeechEnd: (audio) => {
-                    userSpeechEndTime = Date.now();
                     isSpeechActive = false;
+
+                    // Resolve deferred interrupt (echo protection)
+                    if (interruptDeferred) {
+                        const timeSinceMute = Date.now() - deferredMuteTime;
+                        interruptDeferred = false;
+                        deferredMuteTime = null;
+
+                        if (timeSinceMute < 500) {
+                            // Short speech after mute — echo stopped when we muted,
+                            // so VAD detected silence quickly. Resume AI playback.
+                            console.log(`[VAD] Echo detected (${timeSinceMute}ms after mute) — resuming AI playback`);
+                            aiGainNode.gain.value = 1;
+                            currentState = 'ai';
+                            targetAmplitude = 0.5;
+                            speechProbDropTime = null;
+                            return;
+                        }
+
+                        // Speech continued well after mute — real user interrupt.
+                        // Stop old AI audio, then fall through to normal speech_end flow.
+                        console.log(`[VAD] Real interrupt confirmed (${timeSinceMute}ms after mute)`);
+                        aiGainNode.gain.value = 1;
+                        stopAllAudio();
+                        gateOpen = false;
+                        speculativeBuffer = [];
+                        firstAudioReceivedTime = null;
+                        firstPlayAudioCallTime = null;
+                        // Don't send interrupt — speech_end below will trigger
+                        // startPipelineFromSpeechEnd on the server, which cancels
+                        // the old pipeline and starts the new one.
+                    }
+
+                    // Normal onSpeechEnd flow
+                    userSpeechEndTime = Date.now();
                     hasMeasuredThisTurn = false;
 
                     const vadOverhead = speechProbDropTime ? (userSpeechEndTime - speechProbDropTime) : null;
@@ -165,15 +218,15 @@ async function startCall() {
                     console.log('[VAD] Gate opened, flushed ' + bufferedCount + ' buffered chunks');
                 },
                 onFrameProcessed: (probs) => {
-                    if (isSpeechActive && probs.isSpeech < 0.45 && !speechProbDropTime) {
+                    if (isSpeechActive && probs.isSpeech < 0.50 && !speechProbDropTime) {
                         speechProbDropTime = Date.now();
                         console.log(`[TIMING] 🟡 VAD silence detected (prob: ${probs.isSpeech.toFixed(3)}) — redemption countdown starts`);
                     }
-                    if (isSpeechActive && probs.isSpeech >= 0.45 && speechProbDropTime) {
+                    if (isSpeechActive && probs.isSpeech >= 0.50 && speechProbDropTime) {
                         speechProbDropTime = null;
                     }
                 },
-                positiveSpeechThreshold: 0.45,
+                positiveSpeechThreshold: 0.50,
                 negativeSpeechThreshold: 0.30,
                 redemptionMs: 300,
                 minSpeechMs: 250,
@@ -216,7 +269,11 @@ async function startCall() {
             aiAnalyserNode.smoothingTimeConstant = 0.7;
             aiAnalyserNode.minDecibels = -90;
             aiAnalyserNode.maxDecibels = -25;
-            aiAnalyserNode.connect(audioContext.destination);
+
+            // GainNode for echo protection — mutes TTS output to break echo loop
+            aiGainNode = audioContext.createGain();
+            aiAnalyserNode.connect(aiGainNode);
+            aiGainNode.connect(audioContext.destination);
 
             // Hand analysers to visualizer
             vizSetAnalysers(micAnalyserNode, aiAnalyserNode);
@@ -490,6 +547,9 @@ async function endCall() {
 
     micAnalyserNode = null;
     aiAnalyserNode = null;
+    aiGainNode = null;
+    interruptDeferred = false;
+    deferredMuteTime = null;
 
     // Trigger visualizer shutdown animation
     vizShutdown();

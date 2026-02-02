@@ -1,6 +1,11 @@
 export class Logger {
   constructor(context) {
     this.context = context;
+    this.location = null;
+  }
+
+  setLocation(hint, colo) {
+    this.location = `${hint.toUpperCase()}, ${colo.toUpperCase()}`;
   }
 
   // Log levels
@@ -35,7 +40,8 @@ export class Logger {
   // Internal formatter
   _log(level, msg, data) {
     const timestamp = new Date().toISOString().split('T')[1].slice(0, -1); // HH:MM:SS.mmm
-    const prefix = `[${timestamp}] [${level}] [${this.context}]`;
+    const locationTag = this.location ? ` [${this.location}]` : '';
+    const prefix = `[${timestamp}]${locationTag} [${level}] [${this.context}]`;
 
     if (data !== undefined && data !== null) {
       console.log(`${prefix} ${msg}`, data);

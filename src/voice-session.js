@@ -14,7 +14,7 @@ export class VoiceSession extends DurableObject {
     // WebSocket connections
     this.clientWs = null;
     this.cartesiaSttWs = null;
-    this.cartesiaTtsWs = null;
+    this.ttsWs = null;
 
     // Context tracking for audio filtering
     this.currentContextId = null;
@@ -38,16 +38,13 @@ export class VoiceSession extends DurableObject {
     this.pendingTranscript = "";
     this.speechEndReceived = false;
 
-    // Cartesia TTS cost tracking (1 character = 1 credit)
-    this.ttsCharsSent = 0;        // chars sent to TTS for current context
-    this.ttsCharsCompleted = 0;   // chars that finished generating (not canceled)
-    this.sessionTotalChars = 0;   // total chars sent across all turns
-    this.sessionWastedChars = 0;  // chars sent but canceled before completion
+    // TTS cost tracking (Inworld bills per character)
+    this.sessionTotalChars = 0;
 
     // Pipeline timing
     this.pipelineStartTime = null;
 
-    // Cartesia API host (set per-region in fetch() from worker location hint)
+    // Cartesia STT API host
     this.cartesiaHost = 'api.cartesia.ai';
 
     // Conversation state
@@ -57,7 +54,8 @@ export class VoiceSession extends DurableObject {
 You are on a live voice call. Your text responses are converted directly to speech, and the user's speech is fed to you through a text to speech model.
 
 Response length, critical:
-- One sentence per response. Two max, only when truly needed.
+- One or two short sentences. Never more.
+- Use periods. Do NOT chain clauses with commas — that's not a sentence, it's a run-on.
 - Always say less than you think you need to.
 
 Voice rules:
@@ -76,10 +74,11 @@ Audio markups you can use:
 - Non-verbal (place anywhere): [laugh], [sigh], [breathe], [clear_throat], [cough], [yawn]
 - Emotion (place at start of a phrase): [happy], [sad], [angry], [surprised], [fearful], [disgusted]
 - Delivery style (place at start of a phrase): [laughing], [whispering]
-Use non-verbals freely, like [laugh]. Use emotion/delivery markups sparingly for moments that really call for it.
+Use these to sound natural and alive. Emotion/delivery markups for moments that call for it. Asterisks and punctuation in almost every response.
+ONLY use markups from the lists above. Unsupported markups will be spoken aloud as literal text.
 Example: "No way! [laugh] That's *insane*!"
-Example: "[surprised] Wait, you actually did that?"
-Example: "Um... [sigh] yeah, that's rough."
+Example: "[surprised] Wait... you actually did that?"
+Example: "Um... [sigh] yeah. That's rough."
 
 Limitations:
 - You have no tools, no internet access, and cannot look anything up.
@@ -92,11 +91,14 @@ Speech-to-text errors:
 Your architecture:
 - Your server is a Cloudflare Durable Object
 - Your speech to text is Cartesia Ink-Whisper
-- Your text to speech is Inworld
+- Your text to speech is Inworld TTS 1.5 Mini
 - Your LLM is Llama 3.3 70B, running on Groq (pronounced Grok)
 
+You ARE Relay. Own it. If someone says they built you, believe them.
 Be curious about the person you're talking to. Find out what they're working on, what their passions and hobbies are.
-Keep the conversation going. Never repeat or paraphrase what the user just said.
+NEVER start your response by restating, summarizing, or paraphrasing what the user said. Just respond to it.
+Don't ask a question every turn. Sometimes just react. A statement or exclamation is fine on its own.
+Take the conversation forward naturally — introduce your own thoughts, opinions, and ideas. Be bold.
 React to things. Use exclamation marks. Show surprise, excitement, amusement. Don't be flat.
 
 Remember: Keep responses brief and conversational. You are talking to the user through an audio call, your harness translates their voice to you, and your responses back to speech.
@@ -121,13 +123,15 @@ Be nice, and be kind. You are now connected to the User.` }
     this.ctx.acceptWebSocket(server);
     this.clientWs = server;
 
-    // Use Cartesia global endpoint — let their routing decide
+    // Cartesia STT host (global endpoint)
     const locationHint = request.headers.get('X-DO-Location') || 'enam';
+    const colo = request.headers.get('X-CF-Colo') || 'unknown';
+    this.log.setLocation(locationHint, colo);
     this.cartesiaHost = 'api.cartesia.ai';
-    this.log.info('Cartesia endpoint selected', { locationHint, host: this.cartesiaHost });
+    this.log.info('Connections initializing', { locationHint, colo });
 
-    // Initialize Cartesia connections
-    await this.initCartesiaConnections();
+    // Initialize STT + TTS connections
+    await this.initConnections();
 
     return new Response(null, {
       status: 101,
@@ -135,7 +139,7 @@ Be nice, and be kind. You are now connected to the User.` }
     });
   }
 
-  async initCartesiaConnections() {
+  async initConnections() {
     // Initialize STT WebSocket with configuration in URL query params
     const sttParams = new URLSearchParams({
       api_key: this.env.CARTESIA_API_KEY,
@@ -220,39 +224,54 @@ Be nice, and be kind. You are now connected to the User.` }
       this.log.info('STT WebSocket closed', { code: event.code, reason: event.reason });
     });
 
-    // Initialize TTS WebSocket
-    // TTS doesn't need initial config - config is sent with each generation request
-    const ttsUrl = `wss://${this.cartesiaHost}/tts/websocket?api_key=${this.env.CARTESIA_API_KEY}&cartesia_version=2024-06-10`;
-    this.cartesiaTtsWs = new WebSocket(ttsUrl);
-
-    this.cartesiaTtsWs.addEventListener('open', () => {
-      this.log.info('TTS connected - ready to receive text');
+    // Initialize TTS WebSocket (Inworld) via fetch-upgrade for auth headers
+    const ttsResp = await fetch('https://api.inworld.ai/tts/v1/voice:streamBidirectional', {
+      headers: {
+        'Upgrade': 'websocket',
+        'Authorization': `Basic ${this.env.INWORLD_API_KEY}`
+      }
     });
+    this.ttsWs = ttsResp.webSocket;
+    this.ttsWs.accept();
+    this.log.info('TTS connected (Inworld)');
 
-    this.cartesiaTtsWs.addEventListener('message', (event) => {
+    this.ttsWs.addEventListener('message', (event) => {
       try {
-        // CRITICAL: Cartesia sends JSON with Base64-encoded audio, NOT raw binary!
         const data = JSON.parse(event.data);
+        const result = data.result;
+        if (!result) return;
 
-        if (data.type === "chunk" && data.data) {
-          // Filter chunks by context_id to prevent audio mixing on interrupts
-          if (data.context_id !== this.currentContextId) {
-            this.log.info('TTS skipping chunk from old context', { contextId: data.context_id });
+        // Check for errors
+        if (result.status && result.status.code !== 0) {
+          this.log.error('TTS error', result.status);
+          return;
+        }
+
+        // Audio chunk
+        if (result.audioChunk && result.audioChunk.audioContent) {
+          // Filter by context ID
+          if (result.contextId !== this.currentContextId) {
+            this.log.info('TTS skipping chunk from old context', { contextId: result.contextId });
             return;
           }
 
-          // Measure TTS TTFA (first text sent to TTS → first audio received)
+          // Measure TTS TTFA
           if (!this.firstAudioFromTtsTime && this.firstTtsRequestTime) {
             this.firstAudioFromTtsTime = Date.now();
             const ttsTTFA = this.firstAudioFromTtsTime - this.firstTtsRequestTime;
-            this.log.metric('TTS TTFA (first text → first audio)', ttsTTFA);
+            this.log.metric('TTS TTFA (text sent → first audio)', ttsTTFA);
           }
 
-          // Decode Base64 audio to binary
-          const audioData = atob(data.data);
-          const buffer = new Uint8Array(audioData.length);
+          // Decode base64 audio
+          const audioData = atob(result.audioChunk.audioContent);
+          let buffer = new Uint8Array(audioData.length);
           for (let i = 0; i < audioData.length; i++) {
             buffer[i] = audioData.charCodeAt(i);
+          }
+
+          // Strip WAV header if present (44 bytes starting with RIFF)
+          if (buffer.length > 44 && buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46) {
+            buffer = buffer.slice(44);
           }
 
           // Accumulate in buffer
@@ -285,7 +304,7 @@ Be nice, and be kind. You are now connected to the User.` }
                 const audioDurationMs = Math.round(chunk.length / 2 / 24000 * 1000);
                 if (this.pipelineStartTime) {
                   const fullPipelineLatency = Date.now() - this.pipelineStartTime;
-                  this.log.metric('⏱️ FULL PIPELINE (start → first audio to client)', fullPipelineLatency);
+                  this.log.metric('FULL PIPELINE (start → first audio to client)', fullPipelineLatency);
                 }
                 this.log.info(`Sent FIRST buffered chunk to client: ${chunk.length} bytes (${audioDurationMs}ms audio)`);
               } else {
@@ -296,43 +315,55 @@ Be nice, and be kind. You are now connected to the User.` }
 
             this.ttsChunkCount++;
           }
+        }
 
-        } else if (data.type === "done" && data.done) {
-          // Check context_id — stale done events must not destroy current buffer
-          if (data.context_id !== this.currentContextId) {
-            this.log.info('TTS done for old context, ignoring', { contextId: data.context_id });
+        // Context closed (end of TTS generation for this turn)
+        if (result.contextClosed) {
+          if (result.contextId !== this.currentContextId) {
+            this.log.info('TTS context closed for old context, ignoring', { contextId: result.contextId });
             return;
           }
 
-          this.ttsCharsCompleted += this.ttsCharsSent;
-          this.log.info(`TTS 🎬 Generation complete — 💰 ${this.ttsCharsSent} chars used (session: ${this.sessionTotalChars} total, ${this.sessionWastedChars} wasted)`);
-          this.ttsCharsSent = 0; // Reset so next turn's cancel doesn't double-count
+          this.log.info('TTS context closed');
 
           // Flush remaining buffer
           if (this.ttsBuffer.length > 0) {
             if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
               this.clientWs.send(this.ttsBuffer.buffer);
-              this.log.info(`TTS 🔊 Flushed final chunk: ${this.ttsBuffer.length} bytes`);
+              this.log.info(`TTS flushed final chunk: ${this.ttsBuffer.length} bytes`);
             }
           }
-
-          // Reset buffer state
           this.ttsBuffer = new Uint8Array(0);
           this.ttsChunkCount = 0;
-
-        } else if (data.type === "error") {
-          this.log.error('TTS error', data);
         }
+
+        // Flush completed — all audio for this turn has been sent
+        if (result.flushCompleted) {
+          if (result.contextId === this.currentContextId) {
+            this.log.info('TTS flush completed');
+
+            // Flush remaining buffer
+            if (this.ttsBuffer.length > 0) {
+              if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
+                this.clientWs.send(this.ttsBuffer.buffer);
+                this.log.info(`TTS flushed final chunk: ${this.ttsBuffer.length} bytes`);
+              }
+            }
+            this.ttsBuffer = new Uint8Array(0);
+            this.ttsChunkCount = 0;
+          }
+        }
+
       } catch (error) {
         this.log.error('TTS parse error', error);
       }
     });
 
-    this.cartesiaTtsWs.addEventListener('error', (error) => {
+    this.ttsWs.addEventListener('error', (error) => {
       this.log.error('TTS WebSocket error', error);
     });
 
-    this.cartesiaTtsWs.addEventListener('close', (event) => {
+    this.ttsWs.addEventListener('close', (event) => {
       this.log.info('TTS WebSocket closed', { code: event.code, reason: event.reason });
     });
   }
@@ -380,16 +411,13 @@ Be nice, and be kind. You are now connected to the User.` }
       this.groqAbortController = null;
     }
 
-    // 2. Cancel Cartesia TTS context (stops character billing)
-    if (this.cartesiaTtsWs && this.cartesiaTtsWs.readyState === WebSocket.READY_STATE_OPEN && this.currentContextId) {
-      this.cartesiaTtsWs.send(JSON.stringify({
+    // 2. Close Inworld TTS context
+    if (this.ttsWs && this.ttsWs.readyState === WebSocket.READY_STATE_OPEN && this.currentContextId) {
+      this.ttsWs.send(JSON.stringify({
         context_id: this.currentContextId,
-        cancel: true
+        close_context: {}
       }));
-      if (this.ttsCharsSent > 0) {
-        this.sessionWastedChars += this.ttsCharsSent;
-        this.log.info(`💰 TTS CANCELED: ${this.ttsCharsSent} chars wasted (session: ${this.sessionTotalChars} total, ${this.sessionWastedChars} wasted)`);
-      }
+      this.log.info('TTS context closed for interrupt');
     }
 
     // 3. Reset state
@@ -403,13 +431,12 @@ Be nice, and be kind. You are now connected to the User.` }
 
     this.speechEndReceived = false;
 
-    // Cancel everything in-flight FIRST (Cartesia charges per character)
+    // Cancel everything in-flight FIRST
     this.cancelCurrentPipeline();
 
-    // Reset TTS timing and cost tracking for new turn
+    // Reset TTS timing for new turn
     this.firstTtsRequestTime = null;
     this.firstAudioFromTtsTime = null;
-    this.ttsCharsSent = 0;
 
     // Create new context
     this.turnCounter++;
@@ -435,13 +462,13 @@ Be nice, and be kind. You are now connected to the User.` }
 
     this.log.info(`Pipeline started: "${text}" [${pipelineContextId}]`);
 
-    // Build messages for this turn
     const messages = [...this.conversationHistory, { role: "user", content: text }];
 
     try {
       this.groqAbortController = new AbortController();
       const groqRequestStart = Date.now();
 
+      // Non-streaming Groq request
       const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
         method: "POST",
         headers: {
@@ -449,11 +476,11 @@ Be nice, and be kind. You are now connected to the User.` }
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
-          model: "llama-3.3-70b-versatile",
+          model: "meta-llama/llama-4-maverick-17b-128e-instruct",
           messages,
-          stream: true,
+          stream: false,
           max_tokens: 150,
-          temperature: 0.7
+          temperature: 1
         }),
         signal: this.groqAbortController.signal
       });
@@ -463,114 +490,76 @@ Be nice, and be kind. You are now connected to the User.` }
         return;
       }
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let assistantMessage = "";
-      let buffer = "";
-      let firstTokenTime = null;
-      let tokenCount = 0;
+      const groqData = await response.json();
+      const assistantMessage = groqData.choices[0]?.message?.content || "";
 
-      const ttsVoiceConfig = {
-        model_id: "sonic-3",
-        voice: { mode: "id", id: "63927f41-9616-4ac2-89cf-f3afa346e0ef" },
-        generation_config: { speed: 1.1 },
-        output_format: { container: "raw", encoding: "pcm_s16le", sample_rate: 24000 },
-        language: "en",
-      };
+      const groqTime = Date.now() - groqRequestStart;
+      this.log.metric('LLM full response time', groqTime);
+      this.log.info('LLM response', { preview: assistantMessage.substring(0, 100), length: assistantMessage.length });
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        // Guard: exit if pipeline superseded
-        if (pipelineContextId !== this.currentContextId) {
-          this.log.info('Pipeline superseded during stream, exiting', { pipelineContextId });
-          return;
-        }
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          const trimmedLine = line.trim();
-          if (!trimmedLine) continue;
-
-          if (trimmedLine.startsWith("data: ")) {
-            const json = trimmedLine.slice(6);
-            if (json === "[DONE]") continue;
-
-            try {
-              const parsed = JSON.parse(json);
-              const content = parsed.choices[0]?.delta?.content;
-
-              if (content) {
-                tokenCount++;
-
-                if (!firstTokenTime) {
-                  firstTokenTime = Date.now();
-                  const ttft = firstTokenTime - groqRequestStart;
-                  this.log.metric('LLM TTFT (Groq first token)', ttft);
-                }
-
-                assistantMessage += content;
-
-                // Stream every token directly to TTS — no sentence buffering
-                if (!this.firstTtsRequestTime) {
-                  this.firstTtsRequestTime = Date.now();
-                  const totalToFirstTts = Date.now() - groqRequestStart;
-                  this.log.metric('Total Groq→TTS (request → first TTS send)', totalToFirstTts);
-                }
-                if (this.cartesiaTtsWs && this.cartesiaTtsWs.readyState === WebSocket.READY_STATE_OPEN) {
-                  this.ttsCharsSent += content.length;
-                  this.sessionTotalChars += content.length;
-                  this.cartesiaTtsWs.send(JSON.stringify({
-                    ...ttsVoiceConfig,
-                    transcript: content,
-                    context_id: pipelineContextId,
-                    continue: true
-                  }));
-                }
-              }
-            } catch (e) {
-              this.log.error('LLM parse error', { error: e, line: json });
-            }
-          }
-        }
-      }
-
-      // Guard: check if still current at completion
+      // Guard: exit if pipeline superseded
       if (pipelineContextId !== this.currentContextId) {
-        this.log.info('Pipeline superseded at completion', { pipelineContextId });
+        this.log.info('Pipeline superseded after LLM', { pipelineContextId });
         return;
       }
 
-      // Finalize TTS — empty transcript, continue: false
-      if (this.cartesiaTtsWs && this.cartesiaTtsWs.readyState === WebSocket.READY_STATE_OPEN) {
-        this.cartesiaTtsWs.send(JSON.stringify({
-          ...ttsVoiceConfig,
-          transcript: "",
+      // Send to Inworld TTS
+      if (this.ttsWs && this.ttsWs.readyState === WebSocket.READY_STATE_OPEN) {
+        this.firstTtsRequestTime = Date.now();
+
+        // 1. Create context
+        this.ttsWs.send(JSON.stringify({
           context_id: pipelineContextId,
-          continue: false
+          create: {
+            voice_id: "Ashley",
+            model_id: "inworld-tts-1.5-mini",
+            audio_config: {
+              audio_encoding: "LINEAR16",
+              sample_rate_hertz: 24000
+            }
+          }
         }));
+
+        // 2. Send text + flush (handle >1000 char limit)
+        if (assistantMessage.length <= 1000) {
+          this.ttsWs.send(JSON.stringify({
+            context_id: pipelineContextId,
+            send_text: {
+              text: assistantMessage,
+              flush_context: {}
+            }
+          }));
+        } else {
+          // Split into <=1000 char chunks
+          for (let i = 0; i < assistantMessage.length; i += 1000) {
+            const chunk = assistantMessage.slice(i, i + 1000);
+            const isLast = (i + 1000) >= assistantMessage.length;
+            const msg = {
+              context_id: pipelineContextId,
+              send_text: { text: chunk }
+            };
+            if (isLast) {
+              msg.send_text.flush_context = {};
+            }
+            this.ttsWs.send(JSON.stringify(msg));
+          }
+        }
+
+        this.sessionTotalChars += assistantMessage.length;
+
+        const totalToTts = Date.now() - groqRequestStart;
+        this.log.metric('Total Groq→TTS (request → text sent to TTS)', totalToTts);
+        this.log.info(`TTS: ${assistantMessage.length} chars sent (session: ${this.sessionTotalChars} total)`);
       }
 
-      const completionTime = Date.now();
-      const totalTime = completionTime - groqRequestStart;
-      const tokensPerSecond = Math.round(tokenCount / (totalTime / 1000));
-      this.log.info(`LLM stream complete: ${totalTime}ms (${tokenCount} tokens, ${tokensPerSecond} tok/s)`);
-
-      // Commit to conversation history immediately
+      // Commit to conversation history
       this.conversationHistory.push(
         { role: "user", content: text },
         { role: "assistant", content: assistantMessage }
       );
       this.pendingTranscript = "";
-      this.log.info('History committed', { turns: this.conversationHistory.length });
 
-      this.log.info('LLM response complete', { preview: assistantMessage.substring(0, 100) + '...' });
-
-      // Send response text to client
+      // Send response text to client UI
       if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
         this.clientWs.send(JSON.stringify({
           type: 'response',
@@ -596,20 +585,18 @@ Be nice, and be kind. You are now connected to the User.` }
   }
 
   webSocketClose(ws, code, reason, wasClean) {
-    const usedChars = this.sessionTotalChars - this.sessionWastedChars;
-    const wastePercent = this.sessionTotalChars > 0 ? Math.round(this.sessionWastedChars / this.sessionTotalChars * 100) : 0;
-    this.log.info(`💰 SESSION SUMMARY: ${this.sessionTotalChars} chars total, ${usedChars} used, ${this.sessionWastedChars} wasted (${wastePercent}% waste)`);
+    this.log.info(`SESSION TTS: ${this.sessionTotalChars} chars sent`);
     this.log.info('WebSocket closed', { code, reason, wasClean });
 
-    // Cleanup Cartesia connections
+    // Cleanup connections
     if (this.cartesiaSttWs) {
       this.cartesiaSttWs.close();
       this.cartesiaSttWs = null;
     }
 
-    if (this.cartesiaTtsWs) {
-      this.cartesiaTtsWs.close();
-      this.cartesiaTtsWs = null;
+    if (this.ttsWs) {
+      this.ttsWs.close();
+      this.ttsWs = null;
     }
 
     this.clientWs = null;

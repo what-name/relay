@@ -17,6 +17,10 @@ script_name = "relay"
 tag = "v1"
 new_sqlite_classes = ["VoiceSession"]
 
+# Enable persistent log storage (queryable in dashboard)
+[observability]
+enabled = true
+
 # Environment variables (secrets set via: wrangler secret put KEY_NAME)
 # Local development uses .dev.vars file
 # Production secrets: wrangler secret put GROQ_API_KEY
