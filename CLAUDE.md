@@ -17,11 +17,11 @@ Previous local prototype (`speakeasy`) achieved 883ms. Moving to edge computing 
 
 ## Tech Stack
 
-- **Frontend**: Pipecat Client SDK (browser VAD + audio)
+- **Frontend**: Custom vanilla JS (Silero VAD via @ricky0123/vad-web + raw WebSocket + Web Audio API)
 - **Backend**: Cloudflare Durable Objects (JavaScript, stateful WebSocket)
 - **STT**: Cartesia Ink (Whisper) ~150ms
-- **LLM**: Groq llama-3.3-70b-versatile (FIXED requirement) ~200-300ms TTFT
-- **TTS**: Cartesia Sonic 3 ~40ms TTFA
+- **LLM**: Groq llama-4-maverick-17b-128e-instruct ~200-300ms TTFT
+- **TTS**: Inworld TTS 1.5 Mini ~200ms TTFA
 
 
 ## Testing Priorities
@@ -40,7 +40,8 @@ Previous local prototype (`speakeasy`) achieved 883ms. Moving to edge computing 
 Full implementation details in `implementation-plan.md`
 Migration context in `CONTEXT.md`
 
-- Pipecat: https://docs.pipecat.ai/client/js/introduction
-- Cartesia: https://docs.cartesia.ai/
+- Cartesia (STT): https://docs.cartesia.ai/
 - Groq: https://console.groq.com/docs
+- Inworld TTS: https://docs.inworld.ai/
 - Cloudflare DOs: https://developers.cloudflare.com/durable-objects/
+- Silero VAD: https://github.com/ricky0123/vad
