@@ -246,9 +246,10 @@ Be nice, and be kind. You are now connected to the User.` }
 
         // Audio chunk
         if (result.audioChunk && result.audioChunk.audioContent) {
+          const chunkProcessStart = Date.now();
+
           // Filter by context ID
           if (result.contextId !== this.currentContextId) {
-            this.log.info('TTS skipping chunk from old context', { contextId: result.contextId });
             return;
           }
 
@@ -281,14 +282,15 @@ Be nice, and be kind. You are now connected to the User.` }
           if (this.clientWs && this.clientWs.readyState === WebSocket.READY_STATE_OPEN) {
             this.clientWs.send(buffer.buffer);
 
-            const audioDurationMs = Math.round(buffer.length / 2 / 24000 * 1000);
             if (!this.sentFirstChunk) {
               this.sentFirstChunk = true;
+              const chunkProcessTime = Date.now() - chunkProcessStart;
               if (this.pipelineStartTime) {
                 const fullPipelineLatency = Date.now() - this.pipelineStartTime;
                 this.log.metric('FULL PIPELINE (start → first audio to client)', fullPipelineLatency);
               }
-              this.log.info(`Sent first chunk to client: ${buffer.length} bytes (${audioDurationMs}ms audio)`);
+              this.log.metric('Audio handler processing (first chunk)', chunkProcessTime);
+              this.log.info(`Sent first chunk to client: ${buffer.length} bytes (${Math.round(buffer.length / 2 / 24000 * 1000)}ms audio)`);
             }
           }
         }
@@ -296,11 +298,11 @@ Be nice, and be kind. You are now connected to the User.` }
         // Context closed (end of TTS generation for this turn)
         if (result.contextClosed) {
           if (result.contextId !== this.currentContextId) {
-            this.log.info('TTS context closed for old context, ignoring', { contextId: result.contextId });
             return;
           }
-
           this.log.info('TTS context closed');
+          // Null the ID so cancelCurrentPipeline() won't double-close
+          this.currentContextId = null;
         }
 
         // Flush completed — all audio for this turn has been sent
@@ -423,7 +425,7 @@ Be nice, and be kind. You are now connected to the User.` }
       this.groqAbortController = new AbortController();
       const groqRequestStart = Date.now();
 
-      // Non-streaming Groq request
+      // Streaming Groq request
       const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
         method: "POST",
         headers: {
@@ -431,42 +433,28 @@ Be nice, and be kind. You are now connected to the User.` }
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
-          model: "openai/gpt-oss-120b",
+          model: "qwen/qwen3-32b",
           messages,
-          stream: false,
+          stream: true,
           max_completion_tokens: 150,
           temperature: 1,
-          reasoning_effort: "low",
+          reasoning_effort: "none",
           reasoning_format: "hidden"
         }),
         signal: this.groqAbortController.signal
       });
+
+      const fetchOverhead = Date.now() - groqRequestStart;
+      this.log.metric('Groq fetch overhead (request → headers)', fetchOverhead);
 
       if (!response.ok) {
         this.log.error('LLM error', { status: response.status, statusText: response.statusText });
         return;
       }
 
-      const groqData = await response.json();
-      // Strip any leaked reasoning tokens (<think> tags) — safety fallback
-      let assistantMessage = groqData.choices[0]?.message?.content || "";
-      assistantMessage = assistantMessage.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
-
-      const groqTime = Date.now() - groqRequestStart;
-      this.log.metric('LLM full response time', groqTime);
-      this.log.info('LLM response', { preview: assistantMessage.substring(0, 100), length: assistantMessage.length });
-
-      // Guard: exit if pipeline superseded
-      if (pipelineContextId !== this.currentContextId) {
-        this.log.info('Pipeline superseded after LLM', { pipelineContextId });
-        return;
-      }
-
-      // Send to Inworld TTS
+      // Create TTS context immediately (before reading any LLM tokens).
+      // Fire-and-forget — WebSocket ordering guarantees create is processed before any send_text.
       if (this.ttsWs && this.ttsWs.readyState === WebSocket.READY_STATE_OPEN) {
-        this.firstTtsRequestTime = Date.now();
-
-        // 1. Create context
         this.ttsWs.send(JSON.stringify({
           context_id: pipelineContextId,
           create: {
@@ -478,37 +466,140 @@ Be nice, and be kind. You are now connected to the User.` }
             }
           }
         }));
+      }
 
-        // 2. Send text + flush (handle >1000 char limit)
-        if (assistantMessage.length <= 1000) {
+      // Parse SSE stream, detect sentence boundaries, flush to TTS per-sentence
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = "";         // Incomplete SSE line buffer
+      let sentenceBuffer = "";    // Accumulating current sentence
+      let fullResponse = "";      // Full response for conversation history
+      let firstTokenTime = null;
+      let firstSentenceTime = null;
+      let sentenceCount = 0;
+      let insideThinkBlock = false;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        // Guard: exit if pipeline superseded
+        if (pipelineContextId !== this.currentContextId) {
+          this.log.info('Pipeline superseded during stream', { pipelineContextId });
+          reader.cancel();
+          return;
+        }
+
+        sseBuffer += decoder.decode(value, { stream: true });
+        const lines = sseBuffer.split("\n");
+        sseBuffer = lines.pop(); // Keep incomplete line
+
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const payload = line.slice(6);
+          if (payload === "[DONE]") continue;
+
+          let parsed;
+          try { parsed = JSON.parse(payload); } catch { continue; }
+
+          const token = parsed.choices?.[0]?.delta?.content;
+          if (!token) continue;
+
+          // Measure TTFT
+          if (!firstTokenTime) {
+            firstTokenTime = Date.now();
+            this.log.metric('LLM TTFT', firstTokenTime - groqRequestStart);
+          }
+
+          // Handle leaked <think> tags in streaming mode
+          let processToken = token;
+          if (insideThinkBlock) {
+            const closeIdx = processToken.indexOf("</think>");
+            if (closeIdx !== -1) {
+              insideThinkBlock = false;
+              processToken = processToken.slice(closeIdx + 8);
+            } else {
+              continue; // Skip entire token — still inside think block
+            }
+          }
+          const openIdx = processToken.indexOf("<think>");
+          if (openIdx !== -1) {
+            const before = processToken.slice(0, openIdx);
+            const after = processToken.slice(openIdx + 7);
+            const closeIdx = after.indexOf("</think>");
+            if (closeIdx !== -1) {
+              processToken = before + after.slice(closeIdx + 8);
+            } else {
+              processToken = before;
+              insideThinkBlock = true;
+            }
+          }
+          if (!processToken) continue;
+
+          fullResponse += processToken;
+          sentenceBuffer += processToken;
+
+          // Detect sentence boundaries: .!? or — followed by space or end-of-token
+          // Regex: a boundary char, then whitespace (or end of buffer after more tokens arrive)
+          // We check if sentenceBuffer contains a completed sentence
+          const boundaryMatch = sentenceBuffer.match(/^([\s\S]*?[.!?—])\s([\s\S]*)$/);
+          if (boundaryMatch) {
+            const sentence = boundaryMatch[1].trim();
+            sentenceBuffer = boundaryMatch[2];
+
+            if (sentence && this.ttsWs && this.ttsWs.readyState === WebSocket.READY_STATE_OPEN) {
+              sentenceCount++;
+              if (!firstSentenceTime) {
+                firstSentenceTime = Date.now();
+                this.firstTtsRequestTime = firstSentenceTime; // TTS TTFA measures from first text sent, not context creation
+                this.log.metric('Time to first sentence', firstSentenceTime - groqRequestStart);
+              }
+              this.log.info(`Sentence ${sentenceCount} → TTS: "${sentence.substring(0, 60)}"`);
+              this.ttsWs.send(JSON.stringify({
+                context_id: pipelineContextId,
+                send_text: {
+                  text: sentence,
+                  flush_context: {}
+                }
+              }));
+            }
+          }
+        }
+      }
+
+      // Flush any remaining text in sentence buffer
+      const remaining = sentenceBuffer.trim();
+      if (remaining && this.ttsWs && this.ttsWs.readyState === WebSocket.READY_STATE_OPEN) {
+        if (pipelineContextId === this.currentContextId) {
+          sentenceCount++;
+          if (!firstSentenceTime) {
+            firstSentenceTime = Date.now();
+            this.firstTtsRequestTime = firstSentenceTime;
+            this.log.metric('Time to first sentence', firstSentenceTime - groqRequestStart);
+          }
+          this.log.info(`Sentence ${sentenceCount} (final) → TTS: "${remaining.substring(0, 60)}"`);
           this.ttsWs.send(JSON.stringify({
             context_id: pipelineContextId,
             send_text: {
-              text: assistantMessage,
+              text: remaining,
               flush_context: {}
             }
           }));
-        } else {
-          // Split into <=1000 char chunks
-          for (let i = 0; i < assistantMessage.length; i += 1000) {
-            const chunk = assistantMessage.slice(i, i + 1000);
-            const isLast = (i + 1000) >= assistantMessage.length;
-            const msg = {
-              context_id: pipelineContextId,
-              send_text: { text: chunk }
-            };
-            if (isLast) {
-              msg.send_text.flush_context = {};
-            }
-            this.ttsWs.send(JSON.stringify(msg));
-          }
         }
+      }
 
-        this.sessionTotalChars += assistantMessage.length;
+      const groqTime = Date.now() - groqRequestStart;
+      const assistantMessage = fullResponse.trim();
+      this.log.metric('LLM full stream time', groqTime);
+      this.log.info('LLM response', { preview: assistantMessage.substring(0, 100), length: assistantMessage.length, sentences: sentenceCount });
 
-        const totalToTts = Date.now() - groqRequestStart;
-        this.log.metric('Total Groq→TTS (request → text sent to TTS)', totalToTts);
-        this.log.info(`TTS: ${assistantMessage.length} chars sent (session: ${this.sessionTotalChars} total)`);
+      this.sessionTotalChars += assistantMessage.length;
+      this.log.info(`TTS: ${assistantMessage.length} chars sent in ${sentenceCount} flushes (session: ${this.sessionTotalChars} total)`);
+
+      // Guard: exit if pipeline superseded
+      if (pipelineContextId !== this.currentContextId) {
+        this.log.info('Pipeline superseded after LLM stream', { pipelineContextId });
+        return;
       }
 
       // Commit to conversation history
@@ -523,6 +614,17 @@ Be nice, and be kind. You are now connected to the User.` }
         this.clientWs.send(JSON.stringify({
           type: 'response',
           text: assistantMessage
+        }));
+      }
+
+      // Close TTS context now that all text has been sent.
+      // Don't null currentContextId — audio chunks from the last flush are still in-flight
+      // and need to pass the context ID filter in the TTS handler.
+      // The contextClosed handler or next turn's cancelCurrentPipeline() will clean up.
+      if (this.ttsWs && this.ttsWs.readyState === WebSocket.READY_STATE_OPEN && pipelineContextId === this.currentContextId) {
+        this.ttsWs.send(JSON.stringify({
+          context_id: pipelineContextId,
+          close_context: {}
         }));
       }
 
