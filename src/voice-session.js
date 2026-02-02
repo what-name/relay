@@ -46,6 +46,9 @@ export class VoiceSession extends DurableObject {
     // Cartesia STT API host
     this.cartesiaHost = 'api.cartesia.ai';
 
+    // Session lifecycle (prevents reconnect after intentional close)
+    this.sessionEnded = false;
+
     // Conversation state
     this.conversationHistory = [
       { role: "system", content: `Assistant is Relay, a voice AI designed for fast natural conversation with sub-second latency. You are currently a tech demo to show what is possible with fast inference.
@@ -137,7 +140,11 @@ Be nice, and be kind. You are now connected to the User.` }
   }
 
   async initConnections() {
-    // Initialize STT WebSocket with configuration in URL query params
+    this.connectStt();
+    await this.connectTts();
+  }
+
+  connectStt() {
     const sttParams = new URLSearchParams({
       api_key: this.env.CARTESIA_API_KEY,
       cartesia_version: "2024-06-10",
@@ -150,7 +157,7 @@ Be nice, and be kind. You are now connected to the User.` }
     this.cartesiaSttWs = new WebSocket(sttUrl);
 
     this.cartesiaSttWs.addEventListener('open', () => {
-      this.log.info('STT connected with config in URL');
+      this.log.info('STT connected');
     });
 
     this.cartesiaSttWs.addEventListener('message', (event) => {
@@ -219,9 +226,11 @@ Be nice, and be kind. You are now connected to the User.` }
 
     this.cartesiaSttWs.addEventListener('close', (event) => {
       this.log.info('STT WebSocket closed', { code: event.code, reason: event.reason });
+      if (!this.sessionEnded) this.reconnectStt();
     });
+  }
 
-    // Initialize TTS WebSocket (Inworld) via fetch-upgrade for auth headers
+  async connectTts() {
     const ttsResp = await fetch('https://api.inworld.ai/tts/v1/voice:streamBidirectional', {
       headers: {
         'Upgrade': 'websocket',
@@ -323,7 +332,28 @@ Be nice, and be kind. You are now connected to the User.` }
 
     this.ttsWs.addEventListener('close', (event) => {
       this.log.info('TTS WebSocket closed', { code: event.code, reason: event.reason });
+      if (!this.sessionEnded) this.reconnectTts();
     });
+  }
+
+  reconnectStt() {
+    this.log.info('STT reconnecting in 1s...');
+    setTimeout(() => {
+      if (this.sessionEnded) return;
+      this.connectStt();
+    }, 1000);
+  }
+
+  reconnectTts() {
+    this.log.info('TTS reconnecting in 1s...');
+    setTimeout(async () => {
+      if (this.sessionEnded) return;
+      try {
+        await this.connectTts();
+      } catch (err) {
+        this.log.error('TTS reconnect failed', err);
+      }
+    }, 1000);
   }
 
   async webSocketMessage(ws, message) {
@@ -409,7 +439,9 @@ Be nice, and be kind. You are now connected to the User.` }
     const textForPipeline = this.pendingTranscript;
     this.pendingTranscript = "";  // Clear now so stale text can't interfere with echo protection
     this.log.info('Starting pipeline', { text: textForPipeline.substring(0, 80) });
-    this.runPipeline(textForPipeline, newCtxId);
+    this.runPipeline(textForPipeline, newCtxId).catch(err => {
+      this.log.error('Pipeline unhandled error', err);
+    });
   }
 
   async runPipeline(text, pipelineContextId) {
@@ -646,11 +678,12 @@ Be nice, and be kind. You are now connected to the User.` }
   }
 
   webSocketClose(ws, code, reason, wasClean) {
+    this.sessionEnded = true;
     this.log.info('Session ended');
     this.log.info(`SESSION TTS: ${this.sessionTotalChars} chars sent`);
     this.log.info('WebSocket closed', { code, reason, wasClean });
 
-    // Cleanup connections
+    // Cleanup connections (close handlers will check sessionEnded and skip reconnect)
     if (this.cartesiaSttWs) {
       this.cartesiaSttWs.close();
       this.cartesiaSttWs = null;

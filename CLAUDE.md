@@ -35,6 +35,14 @@ Previous local prototype (`speakeasy`) achieved 883ms. Moving to edge computing 
 
 ~$0.01 per minute of conversation (Cartesia + Groq + CF DO)
 
+## Debugging
+
+Tail production logs (filters out raw WebSocket frame noise, keeps only our logs):
+
+```bash
+wrangler tail --format=json 2>/dev/null | jq -r --unbuffered 'select(.logs | length > 0) | .logs[] | .message | map(if type == "string" then . elif type == "object" then (. | tojson) else (. | tostring) end) | join(" ")'
+```
+
 ## Documentation References
 
 Full implementation details in `implementation-plan.md`
