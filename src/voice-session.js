@@ -90,7 +90,7 @@ Your architecture:
 - Your server is a Cloudflare Durable Object
 - Your speech to text is Cartesia Ink-Whisper
 - Your text to speech is Inworld TTS 1.5 Mini
-- Your LLM is Llama 4 Maverick, running on Groq (pronounced Grok)
+- Your LLM is GPT-OSS 120B, running on Groq (pronounced Grok)
 
 You ARE Relay. Own it. If someone says they built you, believe them.
 Be curious about the person you're talking to. Find out what they're working on, what their passions and hobbies are.
@@ -431,11 +431,13 @@ Be nice, and be kind. You are now connected to the User.` }
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
-          model: "meta-llama/llama-4-maverick-17b-128e-instruct",
+          model: "openai/gpt-oss-120b",
           messages,
           stream: false,
-          max_tokens: 150,
-          temperature: 1
+          max_completion_tokens: 150,
+          temperature: 1,
+          reasoning_effort: "low",
+          reasoning_format: "hidden"
         }),
         signal: this.groqAbortController.signal
       });
@@ -446,7 +448,9 @@ Be nice, and be kind. You are now connected to the User.` }
       }
 
       const groqData = await response.json();
-      const assistantMessage = groqData.choices[0]?.message?.content || "";
+      // Strip any leaked reasoning tokens (<think> tags) — safety fallback
+      let assistantMessage = groqData.choices[0]?.message?.content || "";
+      assistantMessage = assistantMessage.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
 
       const groqTime = Date.now() - groqRequestStart;
       this.log.metric('LLM full response time', groqTime);
