@@ -74,11 +74,17 @@ function showLatency(totalMs, m) {
     $('hud').classList.add('visible');
 }
 
+// Captions are off by default: reading the reply before hearing it breaks the illusion
 function caption(who, text) {
     const el = $(who === 'you' ? 'cap-you' : 'cap-ai');
     el.textContent = text;
-    $('captions').classList.add('visible');
+    $('captions').classList.add('has-text');
 }
+
+$('cc-toggle').addEventListener('click', () => {
+    const on = $('captions').classList.toggle('cc-on');
+    $('cc-toggle').classList.toggle('on', on);
+});
 
 // --- Interrupts --------------------------------------------------------
 
