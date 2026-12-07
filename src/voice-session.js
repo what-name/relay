@@ -1,38 +1,21 @@
 import { DurableObject } from "cloudflare:workers";
 import { Logger } from "./logger.js";
+import { systemPrompt, GREETING } from "./persona.js";
 
 const STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions";
 const STT_MODEL = "whisper-large-v3-turbo";
-// The same Qwen 3.8 27B is on Groq too (qwen/qwen3.8-27b). Groq is sometimes faster, but Cerebras
-// was much steadier from Western Europe in our tests (no multi-second spikes).
+// Qwen 3.8 27B on Cerebras with a short reasoning pass. With reasoning fully off, Qwen 3.8 returned
+// empty replies on most turns (on Cerebras and Groq alike); "low" costs ~100 ms and never failed.
+// Groq serves the same model too, but had multi-second spikes from Western Europe in our tests.
 const LLM_URL = "https://api.cerebras.ai/v1/chat/completions";
 const LLM_MODEL = "qwen-3.8-27b";
+const LLM_REASONING = "low";
 const TTS_MODEL = "inworld-tts-1.5-mini";
 const TTS_VOICE = "Piper";
 
 const MIC_RATE = 16000;                 // client sends 16 kHz mono s16le
 const PREROLL_BYTES = MIC_RATE * 2 * 0.3; // keep 300 ms of audio before VAD fires so the first word survives
 const IDLE_HANGUP_MS = 90_000;          // forgotten tabs stop streaming mic audio
-
-function systemPrompt(where) {
-  return `You are Relay, a voice AI on a live call. You exist to show how fast a voice agent can feel.
-
-How you work (explain it simply if asked): the caller's browser detects when they stop talking and streams their audio to a Cloudflare Durable Object. Groq transcribes it with Whisper, you (Qwen 3.8 on Cerebras) write the reply, and Inworld turns each sentence into speech as soon as it's written. The pipeline starts the moment the caller pauses, so the answer is often ready before they've finished their breath. The latency for every turn is shown live on the caller's screen.
-
-Where things are right now:
-- The caller is near ${where.city}, ${where.country}, connected through Cloudflare's ${where.edge} datacenter.
-- You are running in Cloudflare's ${where.server} datacenter.
-These are airport codes. Say the city name, never the code.
-
-Chris Nagy built you. You know nothing else about him, so don't invent details.
-
-How you talk:
-- One or two short sentences. Lead with a quick, natural reaction.
-- Warm, playful, quick-witted, confident. Use contractions. Have opinions.
-- Plain spoken words only: no lists, markdown, emojis, or stage directions. Write numbers as words.
-- Don't end every reply with a question, and never sign off.
-- The caller's words come from speech recognition. If something sounds garbled, say you didn't catch it.`;
-}
 
 function pcmToWav(pcm, sampleRate) {
   const wav = new Uint8Array(44 + pcm.length);
@@ -81,7 +64,7 @@ export class VoiceSession extends DurableObject {
     this.tts = null;
     this.ended = false;
     this.history = [];
-    this.where = { city: "an unknown city", country: "somewhere", edge: "a nearby", server: "a nearby" };
+    this.where = { city: "an unknown city", country: "somewhere", edge: "a nearby", server: "a nearby", weekday: "weekday", localTime: "unknown" };
 
     // Mic audio: a short rolling pre-roll while idle, the whole utterance while the user speaks
     this.audio = [];
@@ -91,6 +74,9 @@ export class VoiceSession extends DurableObject {
 
     this.turn = null;
     this.turnCount = 0;
+    this.startedAt = Date.now();
+    // Per-call accounting, logged when the call ends. "dropped" = speculative turns thrown away because the caller kept talking.
+    this.stats = { pauses: 0, resumes: 0, used: 0, dropped: 0, interrupted: 0, sttCalls: 0, llmCalls: 0, ttsChars: 0, droppedSttCalls: 0, droppedLlmCalls: 0, droppedTtsChars: 0 };
     this.idleTimer = null;
   }
 
@@ -104,6 +90,14 @@ export class VoiceSession extends DurableObject {
 
     const h = (k, d) => request.headers.get(k) || d;
     this.where = { city: h("X-City", "an unknown city"), country: h("X-Country", "somewhere"), edge: h("X-Colo", "a nearby"), server: "a nearby" };
+    const tz = h("X-Timezone", "UTC");
+    try {
+      this.where.weekday = new Date().toLocaleDateString("en-US", { timeZone: tz, weekday: "long" });
+      this.where.localTime = new Date().toLocaleString("en-US", { timeZone: tz, weekday: "long", hour: "numeric", minute: "2-digit" });
+    } catch {
+      this.where.weekday = "weekday";
+      this.where.localTime = "unknown";
+    }
     this.log.setLocation("weur", this.where.edge);
 
     // Warm the STT and LLM connections and find out which datacenter this object runs in, in parallel with TTS setup
@@ -210,9 +204,11 @@ export class VoiceSession extends DurableObject {
         this.resetIdle();
         break;
       case "pause":          // VAD saw silence: start the whole pipeline speculatively
+        this.stats.pauses++;
         if (this.inUtterance) this.startTurn(false);
         break;
       case "resume":         // user kept talking: throw the speculative turn away
+        this.stats.resumes++;
         if (this.turn && this.turn.utterance === this.utterance && !this.turn.committed) {
           this.cancelTurn();
           this.send({ type: "new_turn" });
@@ -262,6 +258,7 @@ export class VoiceSession extends DurableObject {
       t0: Date.now(),
       user: userText,
       reply: "",
+      ttsChars: 0,
     };
     this.turn = turn;
     this.send({ type: "new_turn" });
@@ -277,6 +274,19 @@ export class VoiceSession extends DurableObject {
   cancelTurn() {
     const turn = this.turn;
     if (!turn) return;
+    if (!turn.saved) {
+      const stage = turn.tSentence ? "speaking" : turn.llmCalled ? "llm" : turn.sttCalled ? "stt" : "start";
+      if (!turn.committed) {
+        this.stats.dropped++;
+        this.stats.droppedSttCalls += turn.sttCalled ? 1 : 0;
+        this.stats.droppedLlmCalls += turn.llmCalled ? 1 : 0;
+        this.stats.droppedTtsChars += turn.ttsChars;
+        this.log.info("Turn dropped (caller kept talking)", { id: turn.id, stage, ttsChars: turn.ttsChars });
+      } else if (!turn.done) {
+        this.stats.interrupted++;
+        this.log.info("Turn interrupted", { id: turn.id, stage, ttsChars: turn.ttsChars });
+      }
+    }
     turn.cancelled = true;
     turn.abort.abort();
     if (turn.ttsOpen) this.ttsSend({ context_id: turn.id, close_context: {} });
@@ -286,11 +296,12 @@ export class VoiceSession extends DurableObject {
   saveTurn(turn) {
     if (turn.cancelled || turn.saved || !turn.committed || !turn.done || !turn.reply) return;
     turn.saved = true;
+    this.stats.used++;
     this.history.push({ role: "user", content: turn.user }, { role: "assistant", content: turn.reply });
   }
 
   greet() {
-    this.startTurn(true, "(The caller just connected. Greet them in one short, lively sentence, and work in where they're calling from.)");
+    this.startTurn(true, GREETING);
   }
 
   async transcribe(pcm, signal) {
@@ -315,6 +326,8 @@ export class VoiceSession extends DurableObject {
 
     if (pcm) {
       if (pcm.length < MIC_RATE * 2 * 0.25) return; // under 250 ms: a click, not speech
+      turn.sttCalled = true;
+      this.stats.sttCalls++;
       turn.user = await this.transcribe(pcm, signal);
       turn.tStt = Date.now();
       if (turn.cancelled) return;
@@ -332,10 +345,12 @@ export class VoiceSession extends DurableObject {
     });
     turn.ttsOpen = true;
 
+    turn.llmCalled = true;
+    this.stats.llmCalls++;
     const res = await fetch(LLM_URL, {
       method: "POST",
       headers: { Authorization: `Bearer ${this.env.CEREBRAS_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: LLM_MODEL, messages, stream: true, max_completion_tokens: 200, temperature: 0.9, reasoning_effort: "none" }),
+      body: JSON.stringify({ model: LLM_MODEL, messages, stream: true, max_completion_tokens: 800, temperature: 0.9, reasoning_effort: LLM_REASONING }),
       signal,
     });
     if (!res.ok) throw new Error(`LLM ${res.status}: ${(await res.text()).slice(0, 200)}`);
@@ -347,12 +362,24 @@ export class VoiceSession extends DurableObject {
         turn.tSentence = Date.now();
         this.log.metric("LLM first sentence", turn.tSentence - (turn.tStt ?? turn.t0));
       }
+      turn.ttsChars += text.length;
+      this.stats.ttsChars += text.length;
       this.ttsSend({ context_id: turn.id, send_text: { text, flush_context: {} } });
     };
 
     // Hand each finished sentence to TTS as soon as it's complete
     let sentence = "";
+    let raw = "";
     const consume = (token) => {
+      // Reasoning normally arrives in a separate field; drop it if it ever leaks into the text
+      raw += token;
+      if (raw.trimStart().startsWith("<think>")) {
+        const end = raw.indexOf("</think>");
+        if (end === -1) return;
+        token = raw.slice(end + 8);
+        raw = token;
+        if (!token) return;
+      }
       turn.reply += token;
       sentence += token;
       const m = sentence.match(/^([\s\S]*?[.!?…])\s+([\s\S]*)$/);
@@ -367,9 +394,10 @@ export class VoiceSession extends DurableObject {
 
     this.ttsSend({ context_id: turn.id, close_context: {} });
     turn.reply = turn.reply.trim();
+    if (!turn.reply) this.log.error("LLM returned an empty reply", { id: turn.id });
     turn.done = true;
     this.send({ type: "response", text: turn.reply });
-    this.log.info("Turn done", { user: turn.user.slice(0, 80), reply: turn.reply.slice(0, 120) });
+    this.log.info("Turn done", { id: turn.id, speculative: !turn.committed, user: turn.user.slice(0, 80), reply: turn.reply.slice(0, 160) });
     this.saveTurn(turn);
   }
 
@@ -386,8 +414,8 @@ export class VoiceSession extends DurableObject {
   }
 
   webSocketClose(ws, code, reason) {
-    this.log.info("Call ended", { code, reason, turns: this.turnCount });
     this.cleanup();
+    this.log.info("Call summary", { seconds: Math.round((Date.now() - this.startedAt) / 1000), turns: this.turnCount, ...this.stats });
   }
 
   webSocketError(ws, error) {

@@ -15,6 +15,7 @@ export default {
       headers.set("X-City", cf.city || "");
       headers.set("X-Country", cf.country || "");
       headers.set("X-Colo", cf.colo || "");
+      headers.set("X-Timezone", cf.timezone || "UTC");
 
       const id = env.VOICE_SESSION.newUniqueId();
       const stub = env.VOICE_SESSION.get(id, { locationHint: REGION });

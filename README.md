@@ -24,7 +24,7 @@ speaker ◀── 24 kHz PCM ──────── audio chunks (held behind 
 
 **Echo protection.** When the AI's own voice leaks into the mic, the browser mutes playback for a moment. Echo stops right away; a real interruption keeps going and cancels the answer.
 
-**Edge-aware.** The Worker passes Cloudflare's `request.cf` location to the Durable Object, so the agent knows which city you're calling from and which datacenter it's running in.
+**Edge-aware.** The Worker passes Cloudflare's `request.cf` location and timezone to the Durable Object, so the agent knows your city, your local time, and which datacenter it's running in.
 
 ## Stack
 
@@ -33,7 +33,7 @@ speaker ◀── 24 kHz PCM ──────── audio chunks (held behind 
 | Hosting | Cloudflare Worker + Durable Object (WebSocket hibernation API), pinned to Western Europe |
 | Turn detection | Silero VAD v5 in the browser (`@ricky0123/vad-web`), 32 ms frames |
 | Speech-to-text | Groq `whisper-large-v3-turbo` |
-| LLM | Cerebras `qwen-3.8-27b`, reasoning off |
+| LLM | Cerebras `qwen-3.8-27b`, short reasoning pass (`reasoning_effort: low`) |
 | Text-to-speech | Inworld `inworld-tts-1.5-mini` over a bidirectional WebSocket, voice "Piper" |
 | Frontend | Vanilla JS, Web Audio API, canvas spectrogram |
 
@@ -44,10 +44,10 @@ Measured on 2026-12-07 against the live deployment, with a scripted caller in Tb
 | Step | Typical |
 |---|---|
 | Speech-to-text (Groq Whisper) | 150–300 ms |
-| LLM to first full sentence (Cerebras) | 180–300 ms |
-| TTS to first audio (Inworld) | 130–140 ms |
-| **Server: pause → first audio sent** | **470–620 ms** |
-| **Caller in Tbilisi: pause → first audio received** | **560–710 ms** |
+| LLM to first full sentence (Cerebras, short reasoning) | 250–320 ms |
+| TTS to first audio (Inworld) | 130–200 ms |
+| **Server: pause → first audio sent** | **630–750 ms** |
+| **Caller in Tbilisi: pause → first audio received** | **720–830 ms** |
 
 The live demo shows the same breakdown for your own turns.
 
@@ -61,6 +61,7 @@ I benchmarked the candidates from Durable Objects pinned to different regions (w
 | US East (ORD) | 180–750 ms | 85–170 ms | 95–105 ms | 85–135 ms | 110–235 ms |
 
 - Groq is often the fastest LLM, but it had multi-second spikes during testing. Cerebras serves the same model and was much steadier, which matters more for a demo.
+- With reasoning fully off, Qwen 3.8 returned an empty reply on half or more of the turns in a multi-turn test, on both Cerebras and Groq. A short reasoning pass (`low`) answered every turn and adds about 100 ms on Cerebras.
 - Groq Whisper transcribed a 3.4 s clip in 145–230 ms from Europe. Whisper on Workers AI took 1–3 s.
 - Cartesia had the fastest voice, but its free tier rate-limits at two concurrent requests, so it isn't usable for a public demo.
 - Cloudflare's `me` (Middle East) location hint placed Durable Objects in Milan and Frankfurt, so callers from the Gulf are served from Europe too.
@@ -88,6 +89,7 @@ Each call gets its own Durable Object, and calls hang up after 90 seconds withou
 ```
 src/worker.js          Entry point: static frontend + one Durable Object per call
 src/voice-session.js   The pipeline: audio buffer, STT → LLM → TTS, turn state, metrics
+src/persona.js         Relay's personality and the call facts it can use
 src/logger.js          Log lines for `wrangler tail`
 frontend/app.js        Mic capture, VAD turn-taking, gated playback, latency display
 frontend/visualizer.js Canvas spectrogram
