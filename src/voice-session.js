@@ -15,7 +15,8 @@ const TTS_VOICE = "Piper";
 
 const MIC_RATE = 16000;                 // client sends 16 kHz mono s16le
 const PREROLL_BYTES = MIC_RATE * 2 * 0.3; // keep 300 ms of audio before VAD fires so the first word survives
-const IDLE_HANGUP_MS = 90_000;          // forgotten tabs stop streaming mic audio
+const IDLE_HANGUP_MS = 90_000;
+const FRAGMENT_HOLD_MS = 1500;          // a too-short fragment ("uh, I'd") is kept this long in case the sentence continues          // forgotten tabs stop streaming mic audio
 
 function pcmToWav(pcm, sampleRate) {
   const wav = new Uint8Array(44 + pcm.length);
@@ -47,6 +48,15 @@ async function* sseTokens(body) {
       if (token) yield token;
     }
   }
+}
+
+// Did the mic just pick up our own voice? True when most words of a short transcript appear in what we last said.
+function looksLikeEcho(heard, lastReply) {
+  const words = (t) => t.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").split(/\s+/).filter(Boolean);
+  const said = new Set(words(lastReply || ""));
+  const w = words(heard);
+  if (w.length < 3 || w.length > 12 || !said.size) return false; // single words like "okay" are too ambiguous
+  return w.filter((x) => said.has(x)).length / w.length >= 0.75;
 }
 
 function concat(chunks, total) {
@@ -200,6 +210,7 @@ export class VoiceSession extends DurableObject {
         break;
       case "speech_start":
         this.utterance++;
+        this.echoRisk = !!data.echoRisk;
         this.inUtterance = true;
         this.resetIdle();
         break;
@@ -223,8 +234,17 @@ export class VoiceSession extends DurableObject {
         }
         this.endUtterance();
         break;
-      case "speech_cancel":  // it was echo of our own voice, not the user
-        this.endUtterance();
+      case "speech_cancel":  // too short to be speech, or our own voice echoing back
+        this.log.info("Speech discarded", { reason: data.reason });
+        if (data.reason === "misfire") {
+          this.inUtterance = false;
+          this.holdUntil = Date.now() + FRAGMENT_HOLD_MS; // keep it: if they keep talking, it's the start of their sentence
+        } else {
+          this.endUtterance();
+        }
+        break;
+      case "latency":        // what the caller's screen showed for the last turn
+        this.log.metric("Caller heard first audio", data.ms, { turn: this.turn?.id });
         break;
     }
   }
@@ -232,7 +252,7 @@ export class VoiceSession extends DurableObject {
   pushAudio(chunk) {
     this.audio.push(chunk);
     this.audioBytes += chunk.length;
-    if (!this.inUtterance) {
+    if (!this.inUtterance && !(this.holdUntil > Date.now())) {
       while (this.audio.length > 1 && this.audioBytes - this.audio[0].length >= PREROLL_BYTES) {
         this.audioBytes -= this.audio.shift().length;
       }
@@ -252,6 +272,7 @@ export class VoiceSession extends DurableObject {
     const turn = {
       id: `t${++this.turnCount}`,
       utterance: this.utterance,
+      echoRisk: !userText && this.echoRisk,
       committed,
       cancelled: false,
       abort: new AbortController(),
@@ -297,6 +318,7 @@ export class VoiceSession extends DurableObject {
     if (turn.cancelled || turn.saved || !turn.committed || !turn.done || !turn.reply) return;
     turn.saved = true;
     this.stats.used++;
+    this.lastReply = turn.reply;
     this.history.push({ role: "user", content: turn.user }, { role: "assistant", content: turn.reply });
   }
 
@@ -333,6 +355,10 @@ export class VoiceSession extends DurableObject {
       if (turn.cancelled) return;
       this.log.metric("STT", turn.tStt - turn.t0, { text: turn.user });
       if (!turn.user) return;
+      if (turn.echoRisk && looksLikeEcho(turn.user, this.lastReply)) {
+        this.log.info("Ignored echo of our own voice", { heard: turn.user });
+        return;
+      }
       this.send({ type: "transcript", text: turn.user });
     }
 
@@ -392,7 +418,9 @@ export class VoiceSession extends DurableObject {
     speak(sentence);
     if (turn.cancelled) return;
 
-    this.ttsSend({ context_id: turn.id, close_context: {} });
+    // Leave the TTS context open: Inworld's close_context sometimes re-speaks the last flushed
+    // sentence (~15% of turns in testing). cancelTurn() closes it when the next turn starts,
+    // after this turn's audio is already filtered out.
     turn.reply = turn.reply.trim();
     if (!turn.reply) this.log.error("LLM returned an empty reply", { id: turn.id });
     turn.done = true;

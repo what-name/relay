@@ -10,16 +10,17 @@
 //   vizBoot(), vizShutdown(), vizSetAnalysers(mic, ai)
 //
 // Turn-taking protocol (client → server):
-//   speech_start  VAD heard the user start talking
+//   speech_start  VAD heard something that might be speech (flags possible echo of our own voice)
 //   pause         VAD saw the first silent frame → server starts STT+LLM+TTS speculatively
 //   resume        user kept talking → server discards the speculative turn
 //   speech_end    VAD is sure the user finished → the gate opens and buffered audio plays
-//   interrupt     user talked over the AI → server cancels the current turn
+//   interrupt     real speech (200 ms+) over the AI → server cancels the current turn
 //   speech_cancel what VAD heard was our own voice echoing back
 // =====================================================================
 
 const VAD_POSITIVE = 0.5;
 const VAD_NEGATIVE = 0.35;
+const ECHO_TAIL_MS = 600;   // speakers keep playing a little after Web Audio says it's done
 
 let ws = null;
 let audioContext = null;
@@ -43,6 +44,8 @@ let gateOpen = false;
 
 // Turn-taking + latency
 let isSpeechActive = false;
+let speechIsReal = false;     // lasted minSpeechMs: only then may it interrupt or start a turn
+let playbackEndedAt = 0;
 let pauseSent = false;
 let silenceStart = null;      // first silent VAD frame of the current utterance
 let turnSilenceStart = null;  // silenceStart that belongs to the turn being answered
@@ -136,22 +139,28 @@ async function startCall() {
             positiveSpeechThreshold: VAD_POSITIVE,
             negativeSpeechThreshold: VAD_NEGATIVE,
             redemptionMs: 300,           // silence needed before we treat the turn as finished
-            minSpeechMs: 250,
+            minSpeechMs: 200,
             onnxWASMBasePath: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/',
             baseAssetPath: 'https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.30/dist/',
             onSpeechStart: () => {
                 isSpeechActive = true;
+                speechIsReal = false;
                 pauseSent = false;
                 silenceStart = null;
+                const echoRisk = isPlaying || performance.now() - playbackEndedAt < ECHO_TAIL_MS;
+                sendJson({ type: 'speech_start', echoRisk });
+            },
+            onSpeechRealStart: () => {
+                // Coughs and clicks never get here, so they can't cut the AI off
+                speechIsReal = true;
                 handleUserSpeechStart();
-                sendJson({ type: 'speech_start' });
             },
             onFrameProcessed: (probs) => {
                 if (!isSpeechActive) return;
                 if (probs.isSpeech < VAD_NEGATIVE && silenceStart === null) {
                     silenceStart = performance.now();
-                    // While echo is being verified, don't start a turn yet
-                    if (!interruptDeferred) {
+                    // Only real speech starts a turn, and not while echo is being verified
+                    if (speechIsReal && !interruptDeferred) {
                         pauseSent = true;
                         sendJson({ type: 'pause' });
                     }
@@ -164,22 +173,24 @@ async function startCall() {
                 }
             },
             onVADMisfire: () => {
-                // Too short to be speech. Drop any speculative turn it started.
+                // Too short to be speech
                 isSpeechActive = false;
+                speechIsReal = false;
                 if (pauseSent) sendJson({ type: 'resume' });
                 pauseSent = false;
                 if (interruptDeferred) resolveEcho();
-                sendJson({ type: 'speech_cancel' });
+                sendJson({ type: 'speech_cancel', reason: 'misfire' });
             },
             onSpeechEnd: () => {
                 isSpeechActive = false;
+                speechIsReal = false;
 
                 if (interruptDeferred) {
                     const sinceMute = Date.now() - deferredMuteTime;
                     if (sinceMute < 500) {
                         // Our own voice: speech stopped as soon as we muted. Keep playing.
                         resolveEcho();
-                        sendJson({ type: 'speech_cancel' });
+                        sendJson({ type: 'speech_cancel', reason: 'echo' });
                         return;
                     }
                     // Real interrupt: drop the old answer, then continue as a normal turn
@@ -334,7 +345,9 @@ function playAudio(arrayBuffer) {
     // Latency for this turn: user's first silent frame → this audio starts playing
     if (!measuredThisTurn && turnSilenceStart !== null) {
         measuredThisTurn = true;
-        showLatency(performance.now() + (startTime - now) * 1000 - turnSilenceStart, serverMetrics);
+        const heardMs = performance.now() + (startTime - now) * 1000 - turnSilenceStart;
+        showLatency(heardMs, serverMetrics);
+        sendJson({ type: 'latency', ms: Math.round(heardMs) });
         turnSilenceStart = null;
     }
 
@@ -352,6 +365,7 @@ function playAudio(arrayBuffer) {
         // Only go idle if the AI finished on its own (an interrupt already set the state)
         if (currentState === 'ai' && activeAudioSources.length === 0 && audioContext && audioContext.currentTime >= nextScheduledTime - 0.01) {
             isPlaying = false;
+            playbackEndedAt = performance.now();
             currentState = 'idle';
             targetAmplitude = 0.1;
         }
