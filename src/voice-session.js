@@ -10,8 +10,9 @@ const STT_MODEL = "whisper-large-v3-turbo";
 const LLM_URL = "https://api.cerebras.ai/v1/chat/completions";
 const LLM_MODEL = "qwen-3.8-27b";
 const LLM_REASONING = "low";
-const TTS_MODEL = "inworld-tts-1.5-mini";
+const TTS_MODEL = "inworld-tts-2-flash";
 const TTS_VOICE = "Piper";
+const TTS_SPEED = 1.1;                  // 10% faster than default reads more like a real conversation
 
 const MIC_RATE = 16000;                 // client sends 16 kHz mono s16le
 const PREROLL_BYTES = MIC_RATE * 2 * 0.3; // keep 300 ms of audio before VAD fires so the first word survives
@@ -367,7 +368,7 @@ export class VoiceSession extends DurableObject {
     // Open the TTS context while the LLM spins up, so the first sentence can go straight in
     this.ttsSend({
       context_id: turn.id,
-      create: { voice_id: TTS_VOICE, model_id: TTS_MODEL, audio_config: { audio_encoding: "LINEAR16", sample_rate_hertz: 24000 } },
+      create: { voice_id: TTS_VOICE, model_id: TTS_MODEL, audio_config: { audio_encoding: "LINEAR16", sample_rate_hertz: 24000, speaking_rate: TTS_SPEED } },
     });
     turn.ttsOpen = true;
 

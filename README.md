@@ -14,7 +14,7 @@ Browser                         Cloudflare Durable Object (one per call)
 mic ── 16 kHz PCM ────────────▶ rolling audio buffer
 Silero VAD ── pause ──────────▶ STT  Groq Whisper large-v3-turbo
                                  └▶ LLM  Qwen 3.8 27B on Cerebras (streamed)
-                                     └▶ TTS  Inworld TTS-1.5 Mini, one sentence at a time
+                                     └▶ TTS  Inworld TTS-2 Flash, one sentence at a time
 speaker ◀── 24 kHz PCM ──────── audio chunks (held behind a gate until you're done)
 ```
 
@@ -34,20 +34,22 @@ speaker ◀── 24 kHz PCM ──────── audio chunks (held behind 
 | Turn detection | Silero VAD v5 in the browser (`@ricky0123/vad-web`), 32 ms frames |
 | Speech-to-text | Groq `whisper-large-v3-turbo` |
 | LLM | Cerebras `qwen-3.8-27b`, short reasoning pass (`reasoning_effort: low`) |
-| Text-to-speech | Inworld `inworld-tts-1.5-mini` over a bidirectional WebSocket, voice "Piper" |
+| Text-to-speech | Inworld `inworld-tts-2-flash` over a bidirectional WebSocket, voice "Piper" at 1.1× speed |
 | Frontend | Vanilla JS, Web Audio API, canvas spectrogram |
 
 ## Latency
 
-Measured on 2026-12-07 against the live deployment, with a scripted caller in Tbilisi streaming recorded speech over the same WebSocket protocol the browser uses:
+Measured on 2026-12-07 from a live call in Tbilisi (Chrome, laptop mic). The server logs its own timings, and the browser reports the number it shows on screen:
 
 | Step | Typical |
 |---|---|
-| Speech-to-text (Groq Whisper) | 150–300 ms |
-| LLM to first full sentence (Cerebras, short reasoning) | 250–320 ms |
-| TTS to first audio (Inworld) | 130–200 ms |
-| **Server: pause → first audio sent** | **630–750 ms** |
-| **Caller in Tbilisi: pause → first audio received** | **720–830 ms** |
+| Speech-to-text (Groq Whisper) | 115–135 ms |
+| LLM to first full sentence (Cerebras, short reasoning) | 200–350 ms |
+| TTS to first audio (Inworld TTS-2 Flash) | 120–130 ms |
+| **Server: pause → first audio sent** | **450–600 ms** |
+| **Caller: end of speech → first audio playing** | **540–680 ms** |
+
+About 90 ms of the caller's number is the network between Tbilisi and the server in Western Europe. A few turns read around 800 ms because the browser was still confirming that the caller had stopped talking. The answer was already waiting in the buffer.
 
 The live demo shows the same breakdown for your own turns.
 
@@ -55,7 +57,7 @@ The live demo shows the same breakdown for your own turns.
 
 I benchmarked the candidates from Durable Objects pinned to different regions (warm connections, Qwen 3.8 27B with reasoning off, a 75-character sentence for TTS):
 
-| From a Durable Object in | Groq LLM | Cerebras LLM | Inworld 1.5 Mini | Inworld 2 Flash | Cartesia Sonic 3 |
+| From a Durable Object in (benchmark, warm connections) | Groq LLM | Cerebras LLM | Inworld 1.5 Mini | Inworld 2 Flash | Cartesia Sonic 3 |
 |---|---|---|---|---|---|
 | Western Europe (AMS) | 65–410 ms | 170–350 ms | 145–175 ms | 130–330 ms | 85–95 ms |
 | US East (ORD) | 180–750 ms | 85–170 ms | 95–105 ms | 85–135 ms | 110–235 ms |
