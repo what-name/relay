@@ -155,6 +155,11 @@ async function startCall() {
                 silenceStart = null;
                 const echoRisk = isPlaying || performance.now() - playbackEndedAt < ECHO_TAIL_MS;
                 sendJson({ type: 'speech_start', echoRisk });
+                // Show "you're talking" right away; interrupting waits for real speech
+                if (!isPlaying) {
+                    currentState = 'human';
+                    targetAmplitude = 0.6;
+                }
             },
             onSpeechRealStart: () => {
                 // Coughs and clicks never get here, so they can't cut the AI off
@@ -182,6 +187,10 @@ async function startCall() {
                 // Too short to be speech
                 isSpeechActive = false;
                 speechIsReal = false;
+                if (!isPlaying && currentState === 'human') {
+                    currentState = 'idle';
+                    targetAmplitude = 0.1;
+                }
                 if (pauseSent) sendJson({ type: 'resume' });
                 pauseSent = false;
                 if (interruptDeferred) resolveEcho();
