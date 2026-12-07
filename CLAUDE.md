@@ -1,55 +1,25 @@
-# CLAUDE.md
+# Relay
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Real-time voice AI on Cloudflare Workers + Durable Objects. Goal: the shortest possible time from "user stops talking" to "AI audio starts playing". Live at https://relay.chris-nagy.workers.dev. `README.md` has the architecture, stack, and measured latency.
 
-## What We're Building
+## Layout
 
-**Relay**: Low-latency voice AI. Target is 400-470ms end-to-end from when user stops speaking to when AI audio starts playing.
+- `src/worker.js` — serves `frontend/` and routes `/ws` to a new `VoiceSession` Durable Object (location hint `weur`, passed via `get(id, { locationHint })`).
+- `src/voice-session.js` — per-call pipeline. Groq Whisper STT → Cerebras Qwen 3.8 27B (streamed) → Inworld TTS (one WebSocket per call, one context per turn). Provider constants sit at the top of the file.
+- `frontend/app.js` — mic capture (16 kHz PCM), Silero VAD v5, gated playback, latency display. The turn-taking protocol is documented in the header comment.
 
-This is an MVP - **every millisecond counts**. We're optimizing for speed over features.
+## Turn-taking
 
-## Why This Matters
+The browser sends `speech_start`, `pause` (first silent VAD frame), `resume`, `speech_end` (after 300 ms of silence), `interrupt`, and `speech_cancel` (echo). The server starts a turn speculatively on `pause`, drops it on `resume`, and saves it to history only after `speech_end`. Audio that arrives before `speech_end` is buffered in the browser and played the moment the gate opens.
 
-Previous local prototype (`speakeasy`) achieved 883ms. Moving to edge computing with optimized APIs targeting 400-470ms:
-- Cartesia Sonic 3: 40ms TTFA (vs 400ms for older models)
-- Location pinning: Places compute near APIs (saves 150-300ms)
-- Pre-warmed connections: Groq Keep-Alive enabled by default
+## Secrets
 
-## Tech Stack
-
-- **Frontend**: Custom vanilla JS (Silero VAD via @ricky0123/vad-web + raw WebSocket + Web Audio API)
-- **Backend**: Cloudflare Durable Objects (JavaScript, stateful WebSocket)
-- **STT**: Cartesia Ink (Whisper) ~150ms
-- **LLM**: Groq llama-4-maverick-17b-128e-instruct ~200-300ms TTFT
-- **TTS**: Inworld TTS 1.5 Mini ~200ms TTFA
-
-
-## Testing Priorities
-
-1. **Latency measurement**: Add timestamps, measure each component in detail
-2. **Multi-region**: Test from US, EU, Georgia
-3. **Edge cases**: Rapid interrupts, long silences, network drops, etc.
-4. **Location verification**: Check DO placement with `request.cf.colo`
-
-## Cost Target
-
-~$0.01 per minute of conversation (Cartesia + Groq + CF DO)
+`GROQ_API_KEY`, `CEREBRAS_API_KEY`, `INWORLD_API_KEY` — `.dev.vars` locally, `wrangler secret put` in production.
 
 ## Debugging
 
-Tail production logs (filters out raw WebSocket frame noise, keeps only our logs):
-
 ```bash
-wrangler tail --format=json 2>/dev/null | jq -r --unbuffered 'select(.logs | length > 0) | .logs[] | .message | map(if type == "string" then . elif type == "object" then (. | tojson) else (. | tostring) end) | join(" ")'
+npx wrangler tail --format=json 2>/dev/null | jq -r --unbuffered 'select(.logs | length > 0) | .logs[] | .message | map(tostring) | join(" ")'
 ```
 
-## Documentation References
-
-Full implementation details in `implementation-plan.md`
-Migration context in `CONTEXT.md`
-
-- Cartesia (STT): https://docs.cartesia.ai/
-- Groq: https://console.groq.com/docs
-- Inworld TTS: https://docs.inworld.ai/
-- Cloudflare DOs: https://developers.cloudflare.com/durable-objects/
-- Silero VAD: https://github.com/ricky0123/vad
+Every turn logs `⏱ STT`, `⏱ LLM first sentence`, and `⏱ First audio (server)`.
