@@ -110,7 +110,7 @@ npx wrangler secret put PERPLEXITY_API_KEY   # optional
 npx wrangler deploy
 ```
 
-Each call gets its own Durable Object, hangs up after 90 seconds without speech, and caps at 5 minutes or 30 LLM calls (with per-IP rate limiting and origin checks at the Worker). If the voice provider fails, the page says so and shows the conversation as text. To get a Telegram message when speech, search or replies fail, also set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+Each call gets its own Durable Object. A call ends after 90 seconds without speech, after 10 minutes, or after 60 LLM calls. The Worker only accepts calls from the page's own origin and allows five calls a minute per IP address. If the voice provider fails, the page says so and shows the conversation as text. To get a Telegram message when speech, search or replies fail, also set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 
 ## Files
 

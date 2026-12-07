@@ -53,8 +53,8 @@ const PREROLL_SEC = 0.3;                // words up to 300 ms before VAD fired s
 const FRAGMENT_HOLD_MS = 1500;          // a too-short fragment ("uh, I'd") still counts if the sentence continues this soon
 const FINALIZE_TIMEOUT_MS = 700;
 const IDLE_HANGUP_MS = 90_000;          // forgotten tabs stop streaming mic audio
-const MAX_CALL_MS = 5 * 60_000;         // hard per-call duration cap to protect API credits
-const MAX_LLM_CALLS = 30;               // hard per-call LLM turn cap
+const MAX_CALL_MS = 10 * 60_000;        // a call ends after 10 minutes, to protect API credits
+const MAX_LLM_CALLS = 60;               // ...or after 60 LLM calls (speculative drafts and both search passes count)
 
 // Yields content tokens from an OpenAI-style SSE stream and collects any tool calls into `calls`
 async function* sseTokens(body, calls) {
