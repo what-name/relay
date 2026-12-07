@@ -1,3 +1,4 @@
 # Copy to .dev.vars for `wrangler dev`. Never commit .dev.vars.
 DEEPGRAM_API_KEY=your_deepgram_key  # speech-to-text + text-to-speech  https://console.deepgram.com
 CEREBRAS_API_KEY=your_cerebras_key  # LLM                              https://cloud.cerebras.ai
+PERPLEXITY_API_KEY=your_perplexity_key  # optional: web search tool    https://www.perplexity.ai/account/api

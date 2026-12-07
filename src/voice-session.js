@@ -10,10 +10,43 @@ const TTS_MODEL = "flux-elise-en";
 const TTS_SPEED = 1.05;                 // slightly faster than default reads more like a real conversation
 
 // Qwen 3.8 27B on Cerebras with a short reasoning pass. With reasoning fully off, Qwen 3.8 returned
-// empty replies on most turns (on Cerebras and Groq alike); "low" costs ~100 ms and never failed.
+// empty replies on most turns (on Cerebras and Groq alike). "low" costs ~100 ms; "medium" was no more accurate
+// in testing and sometimes ignored the persona's search rules. No output cap: reasoning counts toward it, and
+// an 800-token cap cut the model off mid-thought (an empty reply) on about 1 in 24 turns.
 const LLM_URL = "https://api.cerebras.ai/v1/chat/completions";
 const LLM_MODEL = "qwen-3.8-27b";
 const LLM_REASONING = "low";
+
+// One tool: web search. Perplexity's Search API answered in 260–470 ms with fresh, dated results.
+// Three results with short snippets keep the second LLM pass fast (~1.5k characters of context).
+const SEARCH_URL = "https://api.perplexity.ai/search";
+const SEARCH_RESULTS = 3;
+const SEARCH_TOKENS_PER_PAGE = 128;
+const TOOLS = [{
+  type: "function",
+  function: {
+    name: "web_search",
+    description: "Search the web for current facts: news, weather, scores, prices, recent events, or anything you're unsure of.",
+    parameters: { type: "object", properties: { query: { type: "string", description: "Short search query" } }, required: ["query"] },
+  },
+}];
+// Spoken the moment the model decides to search, so the caller isn't left in silence. Hardcoded on purpose:
+// the model only returns a tool call here, and asking it for a line first would cost a round trip.
+const FILLERS = [
+  "Let me look that up.",
+  "One sec, I'll check.",
+  "Hang on, let me check that.",
+  "Hmm, let me check.",
+  "Ooh, let me find out.",
+  "Checking on that now.",
+  "Give me a second to look.",
+  "Let me see what's out there.",
+  "Let me pull that up.",
+  "Quick look, one sec.",
+  "I'll find out, hang on.",
+  "Let me search that real quick.",
+];
+const SENTENCE = /^([\s\S]*?(?<!\.)[.!?]["'”’)\]]?)\s+([\s\S]*)$/;   // ". ! ?" + space ends a sentence; "..." doesn't
 
 const MIC_BYTES_PER_SEC = 16000 * 2;    // client sends 16 kHz mono s16le
 const PREROLL_SEC = 0.3;                // words up to 300 ms before VAD fired still count, so the first word survives
@@ -21,23 +54,33 @@ const FRAGMENT_HOLD_MS = 1500;          // a too-short fragment ("uh, I'd") stil
 const FINALIZE_TIMEOUT_MS = 700;
 const IDLE_HANGUP_MS = 90_000;          // forgotten tabs stop streaming mic audio
 
-// Yields content tokens from an OpenAI-style SSE stream
-async function* sseTokens(body) {
+// Yields content tokens from an OpenAI-style SSE stream and collects any tool calls into `calls`
+async function* sseTokens(body, calls) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) return;
-    buf += decoder.decode(value, { stream: true });
-    const lines = buf.split("\n");
-    buf = lines.pop();
-    for (const line of lines) {
-      if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
-      let token;
-      try { token = JSON.parse(line.slice(6)).choices?.[0]?.delta?.content; } catch { continue; }
-      if (token) yield token;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
+        let delta;
+        try { delta = JSON.parse(line.slice(6)).choices?.[0]?.delta; } catch { continue; }
+        for (const tc of delta?.tool_calls || []) {
+          const call = (calls[tc.index ?? 0] ||= { id: "", name: "", args: "" });
+          if (tc.id) call.id = tc.id;
+          call.name += tc.function?.name || "";
+          call.args += tc.function?.arguments || "";
+        }
+        if (delta?.content) yield delta.content;
+      }
     }
+  } finally {
+    reader.cancel().catch(() => {});   // the caller stopped reading early: close the stream
   }
 }
 
@@ -64,7 +107,7 @@ export class VoiceSession extends DurableObject {
     this.client = null;
     this.ended = false;
     this.history = [];
-    this.where = { city: "an unknown city", country: "somewhere", edge: "a nearby", server: "a nearby", weekday: "weekday", localTime: "unknown" };
+    this.where = { city: "an unknown city", country: "somewhere", edge: "a nearby", server: "a nearby", localTime: "unknown" };
 
     // STT: one streaming socket per call. Final words carry timestamps in seconds since the stream began.
     this.stt = null;
@@ -99,13 +142,13 @@ export class VoiceSession extends DurableObject {
     const h = (k, d) => request.headers.get(k) || d;
     this.where = { city: h("X-City", "an unknown city"), country: h("X-Country", "somewhere"), edge: h("X-Colo", "a nearby"), server: "a nearby" };
     const tz = h("X-Timezone", "UTC");
+    // The date matters for search queries: without it the model searched for "2025" results
     try {
-      this.where.weekday = new Date().toLocaleDateString("en-US", { timeZone: tz, weekday: "long" });
-      this.where.localTime = new Date().toLocaleString("en-US", { timeZone: tz, weekday: "long", hour: "numeric", minute: "2-digit" });
+      this.where.localTime = new Date().toLocaleString("en-US", { timeZone: tz, weekday: "long", month: "long", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
     } catch {
-      this.where.weekday = "weekday";
-      this.where.localTime = "unknown";
+      this.where.localTime = new Date().toUTCString();
     }
+    this.canSearch = !!this.env.PERPLEXITY_API_KEY;
     this.log.setLocation("weur", this.where.edge);
 
     // Warm the LLM connection and find out which datacenter this object runs in, while the speech sockets open
@@ -242,15 +285,12 @@ export class VoiceSession extends DurableObject {
 
   async onTtsMessage(ws, event) {
     if (event.data instanceof Blob) event = { data: await event.data.arrayBuffer() };
-    if (!this.loggedAudioType && typeof event.data !== "string") {
-      this.loggedAudioType = true;
-      this.log.info("TTS audio frame type", { type: Object.prototype.toString.call(event.data) });
-    }
     const turn = this.turn;
     if (typeof event.data === "string") {
       let d;
       try { d = JSON.parse(event.data); } catch { return; }
-      if (d.type === "SpeechMetadata" && turn?.ttsSocket === ws) turn.ttsDone = true;
+      // One SpeechMetadata per Flush, sent when that speech's audio is complete
+      if (d.type === "SpeechMetadata" && turn?.ttsSocket === ws) turn.speechesDone++;
       if (d.type === "Error") {
         this.log.error("TTS error", d);
         this.setVoiceDown(true, d.description || d.message || "TTS error");
@@ -336,6 +376,7 @@ export class VoiceSession extends DurableObject {
         if (data.reason === "misfire") {
           this.heldStartSec = this.uttStartSec;
           this.holdUntil = Date.now() + FRAGMENT_HOLD_MS;
+          if (!this.echoRisk) this.answerFragment();
         }
         break;
       case "latency":        // what the caller's screen showed for the last turn
@@ -346,22 +387,38 @@ export class VoiceSession extends DurableObject {
 
   // ---------------------------------------------------------------- Turn pipeline: STT → LLM → TTS
 
-  startTurn(committed, userText = null) {
+  // A soft or choppy sentence can reach the VAD as bursts too short to count as speech.
+  // If Deepgram heard actual words in them, answer anyway instead of going silent.
+  async answerFragment() {
+    const utterance = this.utterance;
+    const t0 = Date.now();
+    const text = await this.utteranceText();
+    if (utterance !== this.utterance || this.inUtterance) return;   // they kept talking; the next turn includes these words
+    if (text.split(/\s+/).filter(Boolean).length < 2) return;      // a lone "yeah" or a cough
+    this.log.info("Answering speech the VAD discarded", { text });
+    this.startTurn(true, { heard: text, t0 });
+  }
+
+  // prompt: an instruction instead of caller speech (the greeting). heard: caller speech already transcribed.
+  startTurn(committed, { prompt = null, heard = null, t0 = Date.now() } = {}) {
     this.cancelTurn();
     const turn = {
       id: `t${++this.turnCount}`,
       utterance: this.utterance,
-      echoRisk: !userText && this.echoRisk,
+      echoRisk: !prompt && !heard && this.echoRisk,
       committed,
       cancelled: false,
       abort: new AbortController(),
-      t0: Date.now(),
-      user: userText,
+      t0,
+      user: prompt,
+      heard,
       reply: "",
       ttsChars: 0,
+      flushes: 0,
+      speechesDone: 0,
     };
     this.turn = turn;
-    this.send({ type: "new_turn" });
+    this.send({ type: "new_turn", fragment: !!heard });
     this.runTurn(turn).catch((err) => {
       if (err.name === "AbortError" || turn.cancelled) return;
       this.log.error("Turn failed", err.message || err);
@@ -387,8 +444,9 @@ export class VoiceSession extends DurableObject {
     }
     turn.cancelled = true;
     turn.abort.abort();
-    // Voice still being generated: stop it and start the next turn on a fresh socket
-    if (turn.ttsSocket && !turn.ttsDone && turn.ttsSocket === this.tts) {
+    // Voice still being generated (or text waiting for a Flush): stop it and start the next turn on a fresh socket
+    const voiceBusy = turn.ttsChars > 0 && !(turn.done && turn.speechesDone >= turn.flushes);
+    if (voiceBusy && turn.ttsSocket === this.tts) {
       const old = this.tts;
       this.tts = null;
       try { old.send(JSON.stringify({ type: "Interrupt" })); old.close(); } catch {}
@@ -406,14 +464,14 @@ export class VoiceSession extends DurableObject {
   }
 
   greet() {
-    this.startTurn(true, GREETING);
+    this.startTurn(true, { prompt: GREETING });
   }
 
   async runTurn(turn) {
     const { signal } = turn.abort;
 
     if (turn.user == null) {
-      turn.user = await this.utteranceText();
+      turn.user = turn.heard ?? await this.utteranceText();
       turn.tStt = Date.now();
       if (turn.cancelled) return;
       this.log.metric("STT", turn.tStt - turn.t0, { text: turn.user });
@@ -425,21 +483,30 @@ export class VoiceSession extends DurableObject {
       this.send({ type: "transcript", text: turn.user });
     }
 
-    const messages = [{ role: "system", content: systemPrompt(this.where) }, ...this.history, { role: "user", content: turn.user }];
-    turn.llmCalled = true;
-    this.stats.llmCalls++;
-    const res = await fetch(LLM_URL, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${this.env.CEREBRAS_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: LLM_MODEL, messages, stream: true, max_completion_tokens: 800, temperature: 0.9, reasoning_effort: LLM_REASONING }),
-      signal,
-    });
-    if (!res.ok) throw new Error(`LLM ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const messages = [{ role: "system", content: systemPrompt(this.where, { canSearch: this.canSearch }) }, ...this.history, { role: "user", content: turn.user }];
+    const ask = async (extra = {}) => {
+      turn.llmCalled = true;
+      this.stats.llmCalls++;
+      const res = await fetch(LLM_URL, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.env.CEREBRAS_API_KEY}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: LLM_MODEL, messages, stream: true, temperature: 0.9, reasoning_effort: LLM_REASONING,
+          ...(this.canSearch && { tools: TOOLS }), ...extra,
+        }),
+        signal,
+      });
+      if (!res.ok) throw new Error(`LLM ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      return res;
+    };
+    const first = await ask();
 
     const tts = await this.ttsReady;
     if (turn.cancelled) return;
     turn.ttsSocket = tts;
+    const toVoice = (msg) => { if (tts && tts.readyState === WebSocket.READY_STATE_OPEN) tts.send(JSON.stringify(msg)); };
     // Whole sentences go to the voice: token-by-token input made Flux guess the intonation mid-sentence
+    let unflushed = false;
     const speak = (text) => {
       text = text.trim();
       if (!text || turn.cancelled) return;
@@ -451,45 +518,121 @@ export class VoiceSession extends DurableObject {
       }
       turn.ttsChars += text.length;
       this.stats.ttsChars += text.length;
-      if (tts && tts.readyState === WebSocket.READY_STATE_OPEN) tts.send(JSON.stringify({ type: "Speak", text }));
+      unflushed = true;
+      toVoice({ type: "Speak", text });
     };
-    let pending = "";
+    // Flux holds text until a Flush; each Flush gets one SpeechMetadata back when its audio is done
+    const flush = () => {
+      if (!unflushed || turn.cancelled) return;
+      unflushed = false;
+      turn.flushes++;
+      toVoice({ type: "Flush" });
+    };
 
-    let raw = "";
-    const consume = (token) => {
-      // Reasoning normally arrives in a separate field; drop it if it ever leaks into the text
-      raw += token;
-      if (raw.trimStart().startsWith("<think>")) {
-        const end = raw.indexOf("</think>");
-        if (end === -1) return;
-        token = raw.slice(end + 8).replace(/^\s+/, "");
-        raw = token;
-        if (!token) return;
+    // Streams one LLM response into the voice, a sentence at a time. Returns the tool calls it asked for.
+    let pending = "";
+    const stream = async (res) => {
+      const calls = [];
+      let raw = "";
+      let started = false;
+      for await (let token of sseTokens(res.body, calls)) {
+        if (turn.cancelled) break;
+        // Reasoning normally arrives in a separate field; drop it if it ever leaks into the text
+        raw += token;
+        if (raw.trimStart().startsWith("<think>")) {
+          const end = raw.indexOf("</think>");
+          if (end === -1) continue;
+          token = raw = raw.slice(end + 8);
+        }
+        if (!started) {
+          token = token.trimStart();
+          if (!token) continue;
+          started = true;
+          if (turn.reply) {                       // second pass after a search: join with a single space
+            turn.reply = turn.reply.trimEnd();
+            token = " " + token;
+          }
+        }
+        turn.reply += token;
+        pending += token;
+        // A tool call written out as text instead of a real call: never read it aloud
+        const leak = pending.indexOf("<tool_call");
+        if (leak > -1) {
+          turn.reply = turn.reply.slice(0, turn.reply.length - (pending.length - leak));
+          pending = pending.slice(0, leak);
+          break;
+        }
+        let m;
+        while ((m = pending.match(SENTENCE))) {
+          speak(m[1]);
+          pending = m[2];
+        }
       }
-      if (!turn.reply) token = token.replace(/^\s+/, "");
-      turn.reply += token;
-      pending += token;
-      // Sentence end: . ! ? (plus a closing quote) followed by a space. "..." mid-sentence doesn't count.
-      let m;
-      while ((m = pending.match(/^([\s\S]*?(?<!\.)[.!?]["'”’)\]]?)\s+([\s\S]*)$/))) {
-        speak(m[1]);
-        pending = m[2];
-      }
+      return calls;
     };
-    for await (const token of sseTokens(res.body)) {
-      if (turn.cancelled) return;
-      consume(token);
+
+    let calls = await stream(first);
+    if (!turn.cancelled && !turn.reply && !calls.length) {
+      this.log.error("LLM returned an empty reply, asking again", { id: turn.id });
+      calls = await stream(await ask());
     }
     if (turn.cancelled) return;
+
+    if (calls.length) {
+      // Say something right away (unless the model already did), then search while it plays
+      if (!turn.reply) {
+        const options = FILLERS.filter((f) => f !== this.lastFiller);   // never the same line twice in a row
+        turn.reply = pending = this.lastFiller = options[Math.floor(Math.random() * options.length)];
+      }
+      speak(pending);
+      pending = "";
+      flush();
+      const results = await Promise.all(calls.map((call) => this.webSearch(call, signal)));
+      if (turn.cancelled) return;
+      turn.searches = calls.map((c) => c.args);
+      messages.push(
+        { role: "assistant", content: turn.reply, tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args } })) },
+        ...calls.map((c, i) => ({ role: "tool", tool_call_id: c.id, content: results[i] })),
+      );
+      await stream(await ask({ tool_choice: "none" }));
+      if (turn.cancelled) return;
+    }
     speak(pending);
-    if (tts && tts.readyState === WebSocket.READY_STATE_OPEN) tts.send(JSON.stringify({ type: "Flush" }));
+    flush();
 
     turn.reply = turn.reply.trim();
     if (!turn.reply) this.log.error("LLM returned an empty reply", { id: turn.id });
     turn.done = true;
     this.send({ type: "response", text: turn.reply });
-    this.log.info("Turn done", { id: turn.id, speculative: !turn.committed, user: turn.user.slice(0, 80), reply: turn.reply.slice(0, 160) });
+    this.log.info("Turn done", { id: turn.id, speculative: !turn.committed, user: turn.user.slice(0, 80), reply: turn.reply.slice(0, 160), searches: turn.searches });
     this.saveTurn(turn);
+  }
+
+  // Perplexity Search, kept tight: top three results, short snippets
+  async webSearch(call, signal) {
+    let query = "";
+    try { query = JSON.parse(call.args).query || ""; } catch {}
+    if (call.name !== "web_search" || !query) return "Invalid search request.";
+    const t = Date.now();
+    try {
+      const res = await fetch(SEARCH_URL, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.env.PERPLEXITY_API_KEY}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ query, max_results: SEARCH_RESULTS, max_tokens_per_page: SEARCH_TOKENS_PER_PAGE }),
+        signal,
+      });
+      if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 160)}`);
+      const { results = [] } = await res.json();
+      this.log.metric("Web search", Date.now() - t, { query, results: results.length });
+      return results
+        .map((r) => `${r.title} (${r.date || "undated"}): ${String(r.snippet || "").replace(/\s+/g, " ").slice(0, 500)}`)
+        .join("\n") || "No results.";
+    } catch (err) {
+      if (err.name === "AbortError") throw err;
+      this.log.error("Web search failed", err.message);
+      this.alert("web search failed", err.message);
+      return "The search failed. Tell the caller you couldn't look it up right now.";
+    }
   }
 
   // ---------------------------------------------------------------- Lifecycle

@@ -17,6 +17,6 @@ new_sqlite_classes = ["VoiceSession"]
 enabled = true
 
 # Secrets: DEEPGRAM_API_KEY (speech in and out), CEREBRAS_API_KEY (Qwen LLM)
-#          optional TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID (failure alerts)
+#          optional PERPLEXITY_API_KEY (web search tool), TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID (failure alerts)
 #   local:      .dev.vars (see .dev.vars.example)
 #   production: wrangler secret put <NAME>

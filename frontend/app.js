@@ -15,7 +15,8 @@
 //   resume        user kept talking → server discards the speculative turn
 //   speech_end    VAD is sure the user finished → the gate opens and buffered audio plays
 //   interrupt     real speech (200 ms+) over the AI → server cancels the current turn
-//   speech_cancel what VAD heard was our own voice echoing back
+//   speech_cancel too short to count as speech (misfire), or our own voice echoing back.
+//                 On a misfire the server still answers if the transcript has 2+ words.
 // =====================================================================
 
 const VAD_POSITIVE = 0.5;
@@ -49,6 +50,7 @@ let playbackEndedAt = 0;
 let pauseSent = false;
 let silenceStart = null;      // first silent VAD frame of the current utterance
 let turnSilenceStart = null;  // silenceStart that belongs to the turn being answered
+let misfireAt = null;         // end of the last too-short burst, in case the server answers it
 let serverMetrics = null;
 let measuredThisTurn = false;
 
@@ -184,7 +186,9 @@ async function startCall() {
                 }
             },
             onVADMisfire: () => {
-                // Too short to be speech
+                // Too short to count as speech. If Deepgram heard real words in it, the server answers anyway
+                // (new_turn with fragment: true), and that answer is timed from here.
+                misfireAt = silenceStart ?? performance.now();
                 isSpeechActive = false;
                 speechIsReal = false;
                 if (!isPlaying && currentState === 'human') {
@@ -277,6 +281,10 @@ async function startCall() {
             if (data.type === 'new_turn') {
                 speculativeBuffer = [];
                 serverMetrics = null;
+                if (data.fragment && misfireAt !== null) {
+                    turnSilenceStart = misfireAt;
+                    measuredThisTurn = false;
+                }
                 if (gateOpen) {
                     stopAllAudio();
                     currentState = 'idle';
