@@ -96,7 +96,7 @@ npx wrangler secret put CEREBRAS_API_KEY
 npx wrangler deploy
 ```
 
-Each call gets its own Durable Object, and calls hang up after 90 seconds without speech. If the voice provider fails, the page says so and shows the conversation as text.
+Each call gets its own Durable Object, and calls hang up after 90 seconds without speech. If the voice provider fails, the page says so and shows the conversation as text. Optional: set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` to get a Telegram message when speech or replies fail.
 
 ## Files
 

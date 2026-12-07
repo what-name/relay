@@ -115,7 +115,11 @@ export class VoiceSession extends DurableObject {
       .then((t) => { this.where.server = /colo=(\w+)/.exec(t)?.[1] || this.where.server; })
       .catch(() => {});
 
-    await Promise.all([this.connectStt().catch((e) => this.log.error("STT connect failed", e.message)), this.connectTts(), located]);
+    await Promise.all([
+      this.connectStt().catch((e) => { this.log.error("STT connect failed", e.message); this.alert("speech-to-text is down", e.message); }),
+      this.connectTts(),
+      located,
+    ]);
     this.log.info("Session started", this.where);
     this.resetIdle();
     this.greet();
@@ -128,6 +132,21 @@ export class VoiceSession extends DurableObject {
     if (!this.client || this.client.readyState !== WebSocket.READY_STATE_OPEN) return;
     const isJson = msg !== null && typeof msg === "object" && Object.getPrototypeOf(msg) === Object.prototype;
     this.client.send(isJson ? JSON.stringify(msg) : msg);
+  }
+
+  // Telegram ping for failures that break the demo; once per kind per call. Optional: needs both secrets.
+  alert(kind, detail) {
+    (this.alerted ||= new Set());
+    if (this.alerted.has(kind)) return;
+    this.alerted.add(kind);
+    const { TELEGRAM_BOT_TOKEN: token, TELEGRAM_CHAT_ID: chat } = this.env;
+    if (!token || !chat) return;
+    const text = `Relay: ${kind}\n${String(detail).slice(0, 300)}\n${new Date().toISOString()} · caller ${this.where.city}, server ${this.where.server}`;
+    fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chat, text }),
+    }).catch((e) => this.log.error("Alert failed", e.message));
   }
 
   resetIdle() {
@@ -159,7 +178,7 @@ export class VoiceSession extends DurableObject {
     ws.addEventListener("close", (e) => {
       if (ws !== this.stt || this.ended) return;
       this.log.error("STT socket closed", { code: e.code, reason: e.reason });
-      setTimeout(() => !this.ended && this.connectStt().catch((err) => this.log.error("STT reconnect failed", err.message)), 300);
+      setTimeout(() => !this.ended && this.connectStt().catch((err) => { this.log.error("STT reconnect failed", err.message); this.alert("speech-to-text is down", err.message); }), 300);
     });
   }
 
@@ -261,7 +280,10 @@ export class VoiceSession extends DurableObject {
     if (down === this.voiceDown) return;
     this.voiceDown = down;
     this.send({ type: down ? "voice_down" : "voice_up", reason });
-    if (down) this.log.error("Voice offline", { reason });
+    if (down) {
+      this.log.error("Voice offline", { reason });
+      this.alert("voice is offline", reason);
+    }
   }
 
   // ---------------------------------------------------------------- Client messages
@@ -343,6 +365,7 @@ export class VoiceSession extends DurableObject {
     this.runTurn(turn).catch((err) => {
       if (err.name === "AbortError" || turn.cancelled) return;
       this.log.error("Turn failed", err.message || err);
+      this.alert("a reply failed", err.message || err);
       this.send({ type: "error", message: String(err.message || err) });
     });
   }

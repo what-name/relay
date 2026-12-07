@@ -15,7 +15,7 @@ The browser sends `speech_start`, `pause` (first silent VAD frame), `resume`, `s
 
 ## Secrets
 
-`DEEPGRAM_API_KEY`, `CEREBRAS_API_KEY` — `.dev.vars` locally, `wrangler secret put` in production.
+`DEEPGRAM_API_KEY`, `CEREBRAS_API_KEY` — `.dev.vars` locally, `wrangler secret put` in production. Optional `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` enable failure alerts (`alert()` in `voice-session.js`, once per failure kind per call).
 
 ## Debugging
 
