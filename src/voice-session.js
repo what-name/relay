@@ -439,17 +439,21 @@ export class VoiceSession extends DurableObject {
     const tts = await this.ttsReady;
     if (turn.cancelled) return;
     turn.ttsSocket = tts;
+    // Whole sentences go to the voice: token-by-token input made Flux guess the intonation mid-sentence
     const speak = (text) => {
+      text = text.trim();
       if (!text || turn.cancelled) return;
       if (!turn.tFirstText) {
         turn.tFirstText = Date.now();
-        this.log.metric("LLM first token", turn.tFirstText - (turn.tStt ?? turn.t0));
+        this.log.metric("LLM first sentence", turn.tFirstText - (turn.tStt ?? turn.t0));
+      } else {
+        text = " " + text;
       }
       turn.ttsChars += text.length;
       this.stats.ttsChars += text.length;
-      // Flux TTS takes raw LLM tokens and decides where to start speaking itself
       if (tts && tts.readyState === WebSocket.READY_STATE_OPEN) tts.send(JSON.stringify({ type: "Speak", text }));
     };
+    let pending = "";
 
     let raw = "";
     const consume = (token) => {
@@ -464,13 +468,20 @@ export class VoiceSession extends DurableObject {
       }
       if (!turn.reply) token = token.replace(/^\s+/, "");
       turn.reply += token;
-      speak(token);
+      pending += token;
+      // Sentence end: . ! ? (plus a closing quote) followed by a space. "..." mid-sentence doesn't count.
+      let m;
+      while ((m = pending.match(/^([\s\S]*?(?<!\.)[.!?]["'”’)\]]?)\s+([\s\S]*)$/))) {
+        speak(m[1]);
+        pending = m[2];
+      }
     };
     for await (const token of sseTokens(res.body)) {
       if (turn.cancelled) return;
       consume(token);
     }
     if (turn.cancelled) return;
+    speak(pending);
     if (tts && tts.readyState === WebSocket.READY_STATE_OPEN) tts.send(JSON.stringify({ type: "Flush" }));
 
     turn.reply = turn.reply.trim();

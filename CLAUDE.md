@@ -5,7 +5,7 @@ Real-time voice AI on Cloudflare Workers + Durable Objects. Goal: the shortest p
 ## Layout
 
 - `src/worker.js` — serves `frontend/` and routes `/ws` to a new `VoiceSession` Durable Object (location hint `weur`, passed via `get(id, { locationHint })`).
-- `src/voice-session.js` — per-call pipeline. Deepgram Nova-3 streaming STT (EU endpoint; `Finalize` on pause, words filtered by utterance start time) → Cerebras Qwen 3.8 27B (streamed, `reasoning_effort: low`; `none` returns empty replies) → Deepgram Flux TTS (`/v2/speak`, one socket per call, tokens streamed in, socket replaced after an interruption). Sends `voice_down`/`voice_up` to the browser when TTS fails. Logs dropped/interrupted turns and a `Call summary` line per call.
+- `src/voice-session.js` — per-call pipeline. Deepgram Nova-3 streaming STT (EU endpoint; `Finalize` on pause, words filtered by utterance start time) → Cerebras Qwen 3.8 27B (streamed, `reasoning_effort: low`; `none` returns empty replies) → Deepgram Flux TTS (`/v2/speak`, one socket per call, whole sentences sent as the LLM finishes them, socket replaced after an interruption). Sends `voice_down`/`voice_up` to the browser when TTS fails. Logs dropped/interrupted turns and a `Call summary` line per call.
 - `src/persona.js` — system prompt (personality + caller location/time facts) and the greeting instruction.
 - `frontend/app.js` — mic capture (16 kHz PCM), Silero VAD v5, gated playback, latency display. The turn-taking protocol is documented in the header comment.
 

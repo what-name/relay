@@ -14,13 +14,13 @@ Browser                         Cloudflare Durable Object (one per call)
 mic ── 16 kHz PCM ────────────▶ STT  Deepgram Nova-3, streaming while you talk
 Silero VAD ── pause ──────────▶ Finalize → transcript (~50 ms)
                                  └▶ LLM  Qwen 3.8 27B on Cerebras (streamed)
-                                     └▶ TTS  Deepgram Flux TTS, fed LLM tokens as they arrive
+                                     └▶ TTS  Deepgram Flux TTS, fed one sentence at a time
 speaker ◀── 24 kHz PCM ──────── audio chunks (held behind a gate until you're done)
 ```
 
 **Speculative turns.** Most voice agents wait for a stretch of silence (here 300 ms) before they start thinking. Relay starts the whole pipeline on the first silent frame. Audio that comes back early waits in a buffer in the browser and plays the instant the silence is confirmed. If you keep talking, the turn is thrown away and a new one starts at your next pause.
 
-**Streaming end to end.** Speech is transcribed while you talk, so the transcript is ready about 50 ms after you pause. LLM tokens go straight into the TTS socket as they arrive, so the voice starts while the rest of the reply is still being written.
+**Streaming end to end.** Speech is transcribed while you talk, so the transcript is ready about 50 ms after you pause. Each sentence goes to the TTS socket the moment the LLM finishes it, so the voice starts while the rest of the reply is still being written. (Feeding it single tokens was a few ms faster but made the intonation worse: the voice had to guess how a sentence would end.)
 
 **Echo protection.** When the AI's own voice leaks into the mic, the browser mutes playback for a moment. Echo stops right away; a real interruption keeps going and cancels the answer.
 
