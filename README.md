@@ -34,7 +34,7 @@ speaker ◀── 24 kHz PCM ──────── audio chunks (held behind 
 | Turn detection | Silero VAD v5 in the browser (`@ricky0123/vad-web`), 32 ms frames |
 | Speech-to-text | Groq `whisper-large-v3-turbo` |
 | LLM | Cerebras `qwen-3.8-27b`, short reasoning pass (`reasoning_effort: low`) |
-| Text-to-speech | Inworld `inworld-tts-2-flash` over a bidirectional WebSocket, voice "Piper" at 1.1× speed |
+| Text-to-speech | Inworld `inworld-tts-2-flash` over a bidirectional WebSocket, voice "Piper" at 1.05× speed |
 | Frontend | Vanilla JS, Web Audio API, canvas spectrogram |
 
 ## Latency

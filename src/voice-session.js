@@ -12,7 +12,7 @@ const LLM_MODEL = "qwen-3.8-27b";
 const LLM_REASONING = "low";
 const TTS_MODEL = "inworld-tts-2-flash";
 const TTS_VOICE = "Piper";
-const TTS_SPEED = 1.1;                  // 10% faster than default reads more like a real conversation
+const TTS_SPEED = 1.05;                 // slightly faster than default reads more like a real conversation
 
 const MIC_RATE = 16000;                 // client sends 16 kHz mono s16le
 const PREROLL_BYTES = MIC_RATE * 2 * 0.3; // keep 300 ms of audio before VAD fires so the first word survives
