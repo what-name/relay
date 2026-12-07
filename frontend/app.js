@@ -279,6 +279,13 @@ async function startCall() {
                 caption('you', data.text);
             } else if (data.type === 'response') {
                 caption('ai', data.text);
+            } else if (data.type === 'voice_down') {
+                // No voice: say so, and show the conversation as text instead of going silent
+                $('voice-banner').classList.add('visible');
+                $('captions').classList.add('cc-on');
+                $('cc-toggle').classList.add('on');
+            } else if (data.type === 'voice_up') {
+                $('voice-banner').classList.remove('visible');
             } else if (data.type === 'error') {
                 console.error('[Relay]', data.message);
             }

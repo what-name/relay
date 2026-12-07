@@ -16,6 +16,6 @@ new_sqlite_classes = ["VoiceSession"]
 [observability]
 enabled = true
 
-# Secrets: GROQ_API_KEY (Whisper STT), CEREBRAS_API_KEY (Qwen LLM), INWORLD_API_KEY (TTS)
+# Secrets: DEEPGRAM_API_KEY (speech in and out), CEREBRAS_API_KEY (Qwen LLM)
 #   local:      .dev.vars (see .dev.vars.example)
 #   production: wrangler secret put <NAME>
