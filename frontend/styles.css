@@ -104,18 +104,67 @@ canvas {
     background: rgba(80, 220, 160, 0.06);
 }
 
-.demo-notice {
+.repo-link {
     position: absolute;
-    top: 30px;
+    bottom: 40px;
+    right: 40px;
+    font-size: 11px;
+    letter-spacing: 0.3em;
+    color: rgba(255, 255, 255, 0.35);
+    text-decoration: none;
+    pointer-events: auto;
+    transition: color 0.3s;
+}
+
+.repo-link:hover { color: rgba(255, 255, 255, 0.8); }
+
+.hud {
+    position: absolute;
+    bottom: 40px;
+    left: 40px;
+    opacity: 0;
+    transition: opacity 0.5s;
+}
+
+.hud.visible { opacity: 1; }
+
+.hud-label {
+    font-size: 9px;
+    letter-spacing: 0.3em;
+    color: rgba(255, 255, 255, 0.35);
+}
+
+.hud-total {
+    font-size: 28px;
+    font-weight: 700;
+    color: rgba(80, 220, 160, 0.85);
+    margin: 4px 0 2px;
+}
+
+.hud-split {
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    color: rgba(255, 255, 255, 0.4);
+}
+
+.captions {
+    position: absolute;
+    top: 96px;
     left: 50%;
     transform: translateX(-50%);
-    font-size: 10px;
-    letter-spacing: 0.3em;
-    line-height: 1.6;
-    color: rgba(255, 120, 120, 0.45);
+    width: min(640px, 86vw);
     text-align: center;
-    pointer-events: none;
+    font-size: 13px;
+    line-height: 1.6;
+    opacity: 0;
+    transition: opacity 0.5s;
 }
+
+.captions.visible { opacity: 1; }
+.cap-you { color: rgba(255, 255, 255, 0.4); }
+.cap-you:not(:empty)::before { content: "YOU  "; letter-spacing: 0.2em; font-size: 10px; }
+.cap-ai { color: rgba(120, 220, 255, 0.75); margin-top: 6px; }
+.cap-ai:not(:empty)::before { content: "RELAY  "; letter-spacing: 0.2em; font-size: 10px; }
 
 .corner-l, .corner-r {
     position: absolute;
@@ -127,6 +176,16 @@ canvas {
 }
 
 .corner-l { left: 40px; }
+
+.tagline {
+    display: block;
+    margin-top: 8px;
+    font-size: 9px;
+    font-weight: 400;
+    letter-spacing: 0.25em;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.3);
+}
 .corner-r { right: 40px; text-align: right; }
 
 .state-indicator {
@@ -147,11 +206,10 @@ canvas {
 }
 
 @media (max-width: 600px) {
-    .demo-notice {
-        top: 10px;
-        font-size: 8px;
-        letter-spacing: 0.2em;
-    }
+    .hud { left: 20px; bottom: 20px; }
+    .hud-total { font-size: 22px; }
+    .repo-link { right: 20px; bottom: 20px; }
+    .captions { top: 90px; font-size: 12px; }
 
     .corner-l, .corner-r {
         top: 50px;

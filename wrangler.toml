@@ -1,27 +1,21 @@
 name = "relay"
 main = "src/worker.js"
-compatibility_date = "2025-01-28"
+compatibility_date = "2026-11-01"
 
-# Static assets
 [assets]
 directory = "frontend"
 
-# Durable Objects configuration
 [[durable_objects.bindings]]
 name = "VOICE_SESSION"
 class_name = "VoiceSession"
-script_name = "relay"
 
-# Migrations for Durable Objects
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["VoiceSession"]
 
-# Enable persistent log storage (queryable in dashboard)
 [observability]
 enabled = true
 
-# Environment variables (secrets set via: wrangler secret put KEY_NAME)
-# Local development uses .dev.vars file
-# Production secrets: wrangler secret put GROQ_API_KEY
-#                     wrangler secret put CARTESIA_API_KEY
+# Secrets: GROQ_API_KEY (Whisper STT), CEREBRAS_API_KEY (Qwen LLM), INWORLD_API_KEY (TTS)
+#   local:      .dev.vars (see .dev.vars.example)
+#   production: wrangler secret put <NAME>

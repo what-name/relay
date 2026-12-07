@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Relay</title>
     <meta property="og:title" content="Relay" />
-    <meta property="og:description" content="Low-latency voice AI" />
+    <meta property="og:description" content="Talk to a voice AI that answers in about half a second. Built on Cloudflare Durable Objects, Groq and Inworld." />
     <meta property="og:image" content="https://relay.chris-nagy.workers.dev/preview.jpg" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
@@ -14,6 +14,7 @@
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:image" content="https://relay.chris-nagy.workers.dev/preview.jpg" />
     <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect width=%2216%22 height=%2216%22 fill=%22%23000%22/%3E%3Cpath d=%22M2 8h2l2-5 2 10 2-7 1 2h3%22 stroke=%22%2350dca0%22 fill=%22none%22 stroke-width=%221.5%22/%3E%3C/svg%3E">
     <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -23,11 +24,22 @@
     <div class="vignette-subtle"></div>
 
     <div class="ui-layer">
-        <div class="demo-notice">DEMO BUILD<br>NOT INTENDED FOR PRODUCTION</div>
-        <div class="corner-l">RELAY</div>
+        <a class="repo-link" href="https://github.com/what-name/relay" target="_blank" rel="noopener">SOURCE ↗</a>
+        <div class="corner-l">RELAY<span class="tagline">Voice AI · every turn timed live</span></div>
         <div class="corner-r" id="connection-status">OFFLINE</div>
 
         <div class="state-indicator" id="state-text">LISTENING</div>
+
+        <div class="hud" id="hud">
+            <div class="hud-label">YOU STOPPED → IT SPOKE</div>
+            <div class="hud-total" id="hud-total"></div>
+            <div class="hud-split" id="hud-split"></div>
+        </div>
+
+        <div class="captions" id="captions">
+            <div class="cap-you" id="cap-you"></div>
+            <div class="cap-ai" id="cap-ai"></div>
+        </div>
 
         <div class="status pre-call" id="main-status">
             START CALL
