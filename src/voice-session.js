@@ -53,6 +53,8 @@ const PREROLL_SEC = 0.3;                // words up to 300 ms before VAD fired s
 const FRAGMENT_HOLD_MS = 1500;          // a too-short fragment ("uh, I'd") still counts if the sentence continues this soon
 const FINALIZE_TIMEOUT_MS = 700;
 const IDLE_HANGUP_MS = 90_000;          // forgotten tabs stop streaming mic audio
+const MAX_CALL_MS = 5 * 60_000;         // hard per-call duration cap to protect API credits
+const MAX_LLM_CALLS = 30;               // hard per-call LLM turn cap
 
 // Yields content tokens from an OpenAI-style SSE stream and collects any tool calls into `calls`
 async function* sseTokens(body, calls) {
@@ -129,6 +131,7 @@ export class VoiceSession extends DurableObject {
     // Per-call accounting, logged when the call ends. "dropped" = speculative turns thrown away because the caller kept talking.
     this.stats = { pauses: 0, resumes: 0, used: 0, dropped: 0, interrupted: 0, finalizes: 0, llmCalls: 0, ttsChars: 0, droppedLlmCalls: 0, droppedTtsChars: 0 };
     this.idleTimer = null;
+    this.maxCallTimer = null;
   }
 
   async fetch(request) {
@@ -165,6 +168,12 @@ export class VoiceSession extends DurableObject {
     ]);
     this.log.info("Session started", this.where);
     this.resetIdle();
+    this.maxCallTimer = setTimeout(() => {
+      this.log.info("Max call duration reached");
+      this.send({ type: "limit_reached", reason: "duration" });
+      this.client?.close(1000, "limit");
+      this.cleanup();
+    }, MAX_CALL_MS);
     this.greet();
 
     return new Response(null, { status: 101, webSocket: client });
@@ -401,6 +410,13 @@ export class VoiceSession extends DurableObject {
 
   // prompt: an instruction instead of caller speech (the greeting). heard: caller speech already transcribed.
   startTurn(committed, { prompt = null, heard = null, t0 = Date.now() } = {}) {
+    if (this.stats.llmCalls >= MAX_LLM_CALLS) {
+      this.log.info("Max LLM calls reached");
+      this.send({ type: "limit_reached", reason: "turns" });
+      this.client?.close(1000, "limit");
+      this.cleanup();
+      return;
+    }
     this.cancelTurn();
     const turn = {
       id: `t${++this.turnCount}`,
@@ -641,6 +657,7 @@ export class VoiceSession extends DurableObject {
     if (this.ended) return;
     this.ended = true;
     clearTimeout(this.idleTimer);
+    clearTimeout(this.maxCallTimer);
     this.cancelTurn();
     for (const ws of [this.tts, this.stt]) {
       try { ws?.close(); } catch {}

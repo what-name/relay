@@ -1,4 +1,14 @@
 # Copy to .dev.vars for `wrangler dev`. Never commit .dev.vars.
-DEEPGRAM_API_KEY=your_deepgram_key  # speech-to-text + text-to-speech  https://console.deepgram.com
-CEREBRAS_API_KEY=your_cerebras_key  # LLM                              https://cloud.cerebras.ai
-PERPLEXITY_API_KEY=your_perplexity_key  # optional: web search tool    https://www.perplexity.ai/account/api
+
+# Speech-to-text and voice: https://console.deepgram.com
+DEEPGRAM_API_KEY=
+
+# LLM: https://cloud.cerebras.ai
+CEREBRAS_API_KEY=
+
+# Optional. Turns on the web search tool: https://www.perplexity.ai/account/api
+PERPLEXITY_API_KEY=
+
+# Optional. Telegram message when speech, search or replies fail.
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=

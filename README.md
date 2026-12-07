@@ -1,122 +1,128 @@
 # Relay
 
-**Live demo: [relay.chris-nagy.workers.dev](https://relay.chris-nagy.workers.dev)** (microphone required)
+A voice AI you talk to in your browser. It answers about half a second after you stop talking, and it can search the web in the middle of a call.
 
-A real-time voice AI that runs on Cloudflare Workers and Durable Objects. Press start and it greets you by city. Talk to it and every answer shows how long it took, from the moment you stopped talking to the moment it started speaking, split into speech-to-text, LLM, voice and network. Ask about the news, the weather or last night's game and it looks it up on the web mid-call.
+**Try it: [relay.chris-nagy.workers.dev](https://relay.chris-nagy.workers.dev)** (needs a microphone)
+
+- **About 0.5 s** from the end of your sentence to its voice. Every reply shows its own timing on screen, split into speech-to-text, LLM, voice and network.
+- **It starts answering before you finish.** The pipeline starts on the first moment of silence. If you keep talking, it throws that draft away.
+- **Web search in about 200 ms**, with a quick "let me check" so the call doesn't go quiet.
 
 ![Relay](frontend/preview.jpg)
+
+Built on Cloudflare Workers and Durable Objects, with Deepgram for speech in and out, Qwen 3.8 27B on Cerebras for the replies, and Perplexity for search.
 
 ## How it works
 
 ```
 Browser                         Cloudflare Durable Object (one per call)
 ───────                         ────────────────────────────────────────
-mic ── 16 kHz PCM ────────────▶ STT  Deepgram Nova-3, streaming while you talk
-Silero VAD ── pause ──────────▶ Finalize → transcript (~50 ms)
-                                 └▶ LLM  Qwen 3.8 27B on Cerebras (streamed)
-                                     ├▶ web_search tool → Perplexity (~200 ms), while a short "let me check" plays
-                                     └▶ TTS  Deepgram Flux TTS, fed one sentence at a time
-speaker ◀── 24 kHz PCM ──────── audio chunks (held behind a gate until you're done)
+mic ── 16 kHz audio ──────────▶ Deepgram Nova-3 transcribes while you talk
+voice detector ── pause ──────▶ final transcript (~50 ms)
+                                 └▶ Qwen 3.8 27B on Cerebras writes the reply
+                                     ├▶ web_search → Perplexity (~200 ms) while "let me check" plays
+                                     └▶ Deepgram Flux voice, one sentence at a time
+speaker ◀── 24 kHz audio ────── held in the browser until you're done talking
 ```
 
-**Speculative turns.** Most voice agents wait for a stretch of silence (here 300 ms) before they start thinking. Relay starts the whole pipeline on the first silent frame. Audio that comes back early waits in a buffer in the browser and plays the instant the silence is confirmed. If you keep talking, the turn is thrown away and a new one starts at your next pause.
+1. **You talk.** The browser streams your microphone to a Durable Object, which passes it on to Deepgram. Deepgram transcribes while you speak.
+2. **You pause.** A voice detector in the browser (Silero VAD) notices the first silent frame and tells the server. Deepgram finishes the transcript in about 50 ms, and the LLM starts right away.
+3. **It answers.** Each finished sentence goes straight to the voice, so Relay starts speaking before the LLM has written the whole reply.
+4. **You're done.** After 300 ms of silence, the browser plays the audio it has been holding. If you start talking again instead, the server drops that answer and starts over at your next pause.
 
-**Streaming end to end.** Speech is transcribed while you talk, so the transcript is ready about 50 ms after you pause. Each sentence goes to the TTS socket the moment the LLM finishes it, so the voice starts while the rest of the reply is still being written. (Feeding it single tokens was a few ms faster but made the intonation worse: the voice had to guess how a sentence would end.)
+A typical voice agent waits for a stretch of silence before it starts thinking. Relay uses that silence to get the answer ready.
 
-**Web search.** The LLM has one tool, `web_search`. When the model calls it, Relay says a short line like "Let me look that up" right away and runs the search while that plays. Perplexity's Search API returns the top three results with short snippets (about 1,500 characters in total), and a second LLM pass turns them into an answer of a sentence or two. In testing, the answer was ready before the "let me check" line finished playing.
+**Web search.** The LLM has one tool, `web_search`. When it uses it, Relay says a short line like "Let me look that up" and runs the search while that line plays. Perplexity returns three results with brief snippets, and a second LLM pass turns them into a one- or two-sentence answer. In testing, the answer was always ready before the "let me check" line ended.
 
-**Soft speech.** The browser's voice detector ignores sounds shorter than 200 ms, so a quiet or choppy question can get thrown away piece by piece. When that happens, Relay checks what Deepgram heard. If it's at least two words, it answers anyway.
+**Interruptions and echo.** Talk over Relay and it stops. If the microphone picks up Relay's own voice, the browser mutes playback for a moment to check. Echo stops right away; a real person keeps talking.
 
-**Echo protection.** When the AI's own voice leaks into the mic, the browser mutes playback for a moment. Echo stops right away; a real interruption keeps going and cancels the answer.
+**Quiet speech.** The voice detector ignores sounds shorter than 200 ms, so a soft or choppy question can get thrown away. When that happens, Relay checks what Deepgram heard and answers if it caught at least two words.
 
-**Edge-aware.** The Worker passes Cloudflare's `request.cf` location and timezone to the Durable Object, so the agent knows your city, your local time, and which datacenter it's running in.
-
-## Stack
-
-| Part | Choice |
-|---|---|
-| Hosting | Cloudflare Worker + Durable Object (WebSocket hibernation API), pinned to Western Europe |
-| Turn detection | Silero VAD v5 in the browser (`@ricky0123/vad-web`), 32 ms frames |
-| Speech-to-text | Deepgram `nova-3`, streaming over WebSocket (EU endpoint) |
-| LLM | Cerebras `qwen-3.8-27b`, short reasoning pass (`reasoning_effort: low`) |
-| Text-to-speech | Deepgram Flux TTS (`flux-elise-en`) over WebSocket (EU endpoint), 1.05× speed |
-| Web search | Perplexity Search API (3 results, short snippets), called through Qwen tool calling |
-| Frontend | Vanilla JS, Web Audio API, canvas spectrogram |
+**Location.** Cloudflare tells the Worker your city and time zone, so Relay knows where you are and what time it is for you.
 
 ## Latency
 
-Measured on 2026-12-07 against the live deployment, with a scripted caller in Tbilisi streaming recorded speech over the same protocol the browser uses:
+Measured on 2026-12-07 against the live site. A script in Tbilisi streamed recorded speech over the same WebSocket protocol the browser uses.
 
 | Step | Typical |
 |---|---|
-| Speech-to-text: pause → final transcript (Deepgram) | 40–90 ms |
-| LLM to first token (Cerebras, short reasoning) | 220–420 ms |
-| TTS to first audio (Deepgram Flux TTS) | 80–95 ms |
-| **Server: pause → first audio sent** | **360–550 ms** |
-| **Caller in Tbilisi: pause → first audio received** | **440–640 ms** |
+| Speech-to-text: pause → final transcript | 40–90 ms |
+| LLM: transcript → first sentence | 220–440 ms |
+| Voice: first sentence → first audio | 75–130 ms |
+| **Server: pause → first audio sent** | **360–580 ms** |
+| **Caller in Tbilisi: pause → first audio heard** | **440–670 ms** |
 
-About 90 ms of the caller's number is the network between Tbilisi and the server in Western Europe. In live calls, some turns read higher because the browser was still confirming that the caller had stopped talking while the answer waited in the buffer.
+About 90 ms of the caller's time is the network between Tbilisi and the server in Western Europe. When Relay searches the web, the "let me check" line starts at 520–580 ms on the server, and the search (about 200 ms) runs while it plays.
 
-The live demo shows the same breakdown for your own turns.
+## Why these providers
 
-### Why these providers
+I tested the options from Durable Objects pinned to different regions, with warm connections.
 
-I benchmarked the candidates from Durable Objects pinned to different regions (warm connections, Qwen 3.8 27B, a 75-character sentence for TTS).
-
-Speech, from Western Europe:
+Speech, measured from Western Europe:
 
 | | Time to result |
 |---|---|
-| Deepgram Nova-3 streaming, Finalize → final transcript (EU endpoint) | 43–49 ms |
+| Deepgram Nova-3 streaming, final transcript after the pause (EU endpoint) | 43–49 ms |
 | Deepgram Nova-3 streaming (global endpoint) | 181–194 ms |
-| Groq Whisper large-v3-turbo, whole utterance after the pause | 216–227 ms |
-| Deepgram Flux TTS, first audio (EU endpoint) | 109–138 ms |
-| Deepgram Aura-2, first audio (EU endpoint) | 113–227 ms |
-| Inworld TTS-2 Flash, first audio (live calls) | 117–131 ms |
+| Groq Whisper large-v3-turbo, whole recording sent after the pause | 216–227 ms |
+| Deepgram Flux voice, first audio (EU endpoint) | 109–138 ms |
+| Deepgram Aura-2 voice, first audio (EU endpoint) | 113–227 ms |
+| Inworld TTS-2 Flash voice, first audio (live calls) | 117–131 ms |
 
-LLM and earlier TTS candidates by region:
+LLM and other voices, by server region:
 
-| From a Durable Object in (benchmark, warm connections) | Groq LLM | Cerebras LLM | Inworld 1.5 Mini | Inworld 2 Flash | Cartesia Sonic 3 |
+| Server region | Groq LLM | Cerebras LLM | Inworld 1.5 Mini | Inworld 2 Flash | Cartesia Sonic 3 |
 |---|---|---|---|---|---|
 | Western Europe (AMS) | 65–410 ms | 170–350 ms | 145–175 ms | 130–330 ms | 85–95 ms |
 | US East (ORD) | 180–750 ms | 85–170 ms | 95–105 ms | 85–135 ms | 110–235 ms |
 
-- Groq is often the fastest LLM, but it had multi-second spikes during testing. Cerebras serves the same model and was much steadier, which matters more for a demo.
-- With reasoning fully off, Qwen 3.8 returned an empty reply on half or more of the turns in a multi-turn test, on both Cerebras and Groq. A short reasoning pass (`low`) answered every turn and adds about 100 ms on Cerebras. `medium` was no more accurate on questions with a checkable answer, and it sometimes ignored the persona's rules about when to search. Reasoning tokens count toward the output limit, so Relay sets none: an 800-token cap cut the model off mid-thought and left it silent on about 1 turn in 24.
-- Streaming STT beats batch Whisper because the words are already transcribed when you pause; Deepgram's EU endpoint cut another ~140 ms over its global one. Whisper on Workers AI took 1–3 s.
-- Cartesia had the fastest voice, but its free tier rate-limits at two concurrent requests, so it isn't usable for a public demo. Inworld was as fast as Deepgram, but Deepgram covers both speech directions with one key.
-- For search, Perplexity's Search API answered in 260–470 ms from Tbilisi and about 210 ms from the server, with dated results. Brave's free plan took 0.7–1.3 s and is limited to one request per second.
-- Cloudflare's `me` (Middle East) location hint placed Durable Objects in Milan and Frankfurt, so callers from the Gulf are served from Europe too.
+- **Cerebras over Groq.** Both serve the same model. Groq was sometimes faster but had multi-second spikes. Cerebras was steady, which matters more in a live demo.
+- **A short reasoning pass.** With reasoning off, Qwen 3.8 returned an empty reply on half or more of the turns in a multi-turn test, on both Cerebras and Groq. The `low` setting answered every turn and adds about 100 ms. `medium` was no more accurate on questions with a checkable answer, and it sometimes broke the prompt's rules about when to search.
+- **No output limit.** Reasoning counts toward the output limit. An 800-token cap cut the model off before it said anything on about 1 turn in 24, so Relay sets no cap.
+- **Streaming speech-to-text.** The words are already transcribed when you pause, so it beats sending the whole recording to Whisper afterwards. Deepgram's EU endpoint saved another ~140 ms over its global one.
+- **Deepgram for the voice.** Cartesia was faster, but its free tier allows only two requests at once, which is too few for a public demo. Inworld was as fast as Deepgram, but Deepgram handles both speech directions with one key.
+- **Whole sentences, not single tokens.** Sending the voice one token at a time was a few ms faster, but the intonation got worse because the voice had to guess how each sentence would end.
+- **Perplexity for search.** It answered in 260–470 ms from Tbilisi and about 200 ms from the server, with dated results. Brave's free plan took 0.7–1.3 s and allows one request per second.
+- **One region.** Cloudflare's Middle East location hint placed Durable Objects in Milan and Frankfurt, so callers from the Gulf are served from Europe anyway.
+
+## Limitations
+
+- English only.
+- The server runs in Western Europe. Callers farther away add network time to the numbers above.
+- Browser only. There is no phone number to call.
 
 ## Run it yourself
 
+You need Node.js 22 or newer and API keys from [Deepgram](https://console.deepgram.com) and [Cerebras](https://cloud.cerebras.ai). A [Perplexity](https://www.perplexity.ai/account/api) key is optional; without it, Relay has no web search and says so if asked.
+
 ```bash
-cp .dev.vars.example .dev.vars   # add DEEPGRAM_API_KEY, CEREBRAS_API_KEY (PERPLEXITY_API_KEY optional)
-npx wrangler dev                 # http://localhost:8787
+git clone https://github.com/what-name/relay && cd relay
+cp .dev.vars.example .dev.vars   # paste your keys
+npx wrangler dev                 # open http://localhost:8787
 ```
 
-Deploy:
+To deploy to your own Cloudflare account:
 
 ```bash
 npx wrangler secret put DEEPGRAM_API_KEY
 npx wrangler secret put CEREBRAS_API_KEY
-npx wrangler secret put PERPLEXITY_API_KEY   # optional: web search
+npx wrangler secret put PERPLEXITY_API_KEY   # optional
 npx wrangler deploy
 ```
 
-Each call gets its own Durable Object, and calls hang up after 90 seconds without speech. If the voice provider fails, the page says so and shows the conversation as text. Without `PERPLEXITY_API_KEY` the search tool is left out and Relay says it can't browse. Optional: set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` to get a Telegram message when speech, search or replies fail.
+Each call gets its own Durable Object, hangs up after 90 seconds without speech, and caps at 5 minutes or 30 LLM calls (with per-IP rate limiting and origin checks at the Worker). If the voice provider fails, the page says so and shows the conversation as text. To get a Telegram message when speech, search or replies fail, also set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 
 ## Files
 
 ```
-src/worker.js          Entry point: static frontend + one Durable Object per call
-src/voice-session.js   The pipeline: streaming STT, LLM with web search, streaming TTS, turn state, metrics
-src/persona.js         Relay's personality and the call facts it can use
+src/worker.js          Serves the page and gives each call its own Durable Object
+src/voice-session.js   The call: speech-to-text, LLM with web search, voice, turn-taking, timing
+src/persona.js         Relay's personality and what it knows about the call
 src/logger.js          Log lines for `wrangler tail`
-frontend/app.js        Mic capture, VAD turn-taking, gated playback, latency display
-frontend/visualizer.js Canvas spectrogram
+frontend/app.js        Microphone, voice detector, buffered playback, timing display
+frontend/visualizer.js Audio visualizer
 ```
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Built by [Chris Nagy](https://nagy.im).
