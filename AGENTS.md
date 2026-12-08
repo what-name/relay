@@ -1,6 +1,6 @@
 # Relay
 
-Browser voice AI on Cloudflare Workers + Durable Objects. The goal is the shortest time from "caller stops talking" to "Relay's voice starts". Live at https://relay.chris-nagy.workers.dev. `README.md` covers the design, providers and measured latency.
+Browser voice AI on Cloudflare Workers + Durable Objects. The goal is the shortest time from "caller stops talking" to "Relay's voice starts". Live at https://relay.nagy.im (also https://relay.chris-nagy.workers.dev). `README.md` covers the design, providers and measured latency.
 
 ## Layout
 
@@ -14,7 +14,7 @@ Browser voice AI on Cloudflare Workers + Durable Objects. The goal is the shorte
 - **Turn-taking.** The browser sends `pause` on the first silent VAD frame and the server starts a turn right away. `resume` drops it; `speech_end` (300 ms of silence) commits it to history. Audio that arrives early waits in the browser until `speech_end`. A `misfire` (too short for the VAD) still gets answered if Deepgram heard 2+ words; that `new_turn` carries `fragment: true`.
 - **LLM.** `reasoning_effort: "low"`: `none` returns empty replies and `medium` tested no better. No `max_completion_tokens`, because reasoning counts toward it and a cap caused silent turns. An empty reply is retried once.
 - **TTS.** Flux speaks only after a `Flush` and sends one `SpeechMetadata` per flush. A turn's voice is finished when every flush has its `SpeechMetadata`; until then an interruption replaces the socket so old audio can't leak into the next turn. Send whole sentences: token-by-token input hurt the intonation.
-- **Limits.** The Worker checks the `Origin` and rate-limits `/ws` to 5 calls a minute per IP (`CALL_LIMITER` in `wrangler.toml`). A call ends after 90 s without speech (`IDLE_HANGUP_MS`), 10 minutes (`MAX_CALL_MS`) or 60 LLM calls (`MAX_LLM_CALLS`, counting speculative drafts and both search passes); the server sends `limit_reached` and closes the socket.
+- **Limits.** Call length and LLM-call caps are constants at the top of `voice-session.js`. The LLM counter includes thrown-away drafts and both search passes.
 - **Search.** When Qwen calls `web_search`, a filler line from `FILLERS` is spoken and flushed at once, the search runs, and a second LLM pass (`tool_choice: "none"`) answers. Keep results tight (3 results, 128 tokens per page).
 
 ## Secrets

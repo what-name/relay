@@ -2,6 +2,10 @@ name = "relay"
 main = "src/worker.js"
 compatibility_date = "2026-11-01"
 
+# relay.nagy.im is the public address; workers.dev stays on so older links keep working.
+routes = [{ pattern = "relay.nagy.im", custom_domain = true }]
+workers_dev = true
+
 [assets]
 directory = "frontend"
 
