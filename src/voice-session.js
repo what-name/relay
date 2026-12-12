@@ -199,14 +199,31 @@ function trimLeadingSilence(buffer, turn) {
   return out.buffer;
 }
 
+// Never pass AbortSignal to a WebSocket upgrade fetch() in workerd — the signal stays bound
+// to the upgraded socket's lifetime and kills it with 1006 when the timer fires.
 async function openSocket(url, key, timeoutMs = SOCKET_CONNECT_TIMEOUT_MS) {
-  const resp = await fetch(url, {
-    headers: { Upgrade: "websocket", Authorization: `Token ${key}` },
-    signal: AbortSignal.timeout(timeoutMs),
+  let timedOut = false;
+  let timer;
+  const connect = fetch(url, { headers: { Upgrade: "websocket", Authorization: `Token ${key}` } }).then(async (resp) => {
+    if (timedOut) {
+      try { resp.webSocket?.accept(); resp.webSocket?.close(); } catch {}
+      throw new Error(`WebSocket connect timeout (${timeoutMs}ms)`);
+    }
+    if (!resp.webSocket) throw new Error(`${resp.status} ${(await resp.text()).slice(0, 160)}`);
+    resp.webSocket.accept();
+    return resp.webSocket;
   });
-  if (!resp.webSocket) throw new Error(`${resp.status} ${(await resp.text()).slice(0, 160)}`);
-  resp.webSocket.accept();
-  return resp.webSocket;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error(`WebSocket connect timeout (${timeoutMs}ms)`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([connect, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export class VoiceSession extends DurableObject {
