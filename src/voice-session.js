@@ -11,13 +11,16 @@ const TTS_MODEL = "flux-elise-en";
 const TTS_SPEED = 1.05;                 // slightly faster than default reads more like a real conversation
 const TTS_EXPRESSIVITY = 1;             // slightly livelier pitch contour than Elise's flat default (0)
 
-// Qwen 3.8 27B on Cerebras with a short reasoning pass. With reasoning fully off, Qwen 3.8 returned
-// empty replies on most turns (on Cerebras and Groq alike). "low" costs ~100 ms; "medium" was no more accurate
-// in testing and sometimes ignored the persona's search rules. No output cap: reasoning counts toward it, and
-// an 800-token cap cut the model off mid-thought (an empty reply) on about 1 in 24 turns.
-const LLM_URL = "https://api.cerebras.ai/v1/chat/completions";
-const LLM_MODEL = "qwen-3.8-27b";
+// Primary LLM: Qwen 3.8 27B on Cerebras (low reasoning, steady latency).
+// Automatic failover: Groq's Qwen 3.8 27B (same weights/API shape) if Cerebras 429s, 5xxs, or stalls > 6 s.
 const LLM_REASONING = "low";
+const LLM_PROVIDERS = [
+  { name: "cerebras", url: "https://api.cerebras.ai/v1/chat/completions", model: "qwen-3.8-27b", keyEnv: "CEREBRAS_API_KEY", timeoutMs: 6000 },
+  { name: "groq", url: "https://api.groq.com/openai/v1/chat/completions", model: "qwen/qwen3.8-27b", keyEnv: "GROQ_API_KEY", timeoutMs: 8000 },
+];
+const SOCKET_CONNECT_TIMEOUT_MS = 6000;
+const MAX_SOCKET_RECONNECTS = 5;
+const OLD_TOOL_SUMMARY_CHARS = 600;
 
 // Tools: Perplexity Search API (~200 ms, dated snippets) + native Cloudflare page reader
 // (Tier 1: direct Accept: text/markdown, Tier 2: Workers AI toMarkdown() on HTML, Tier 3: r.jina.ai / markdown.new fallback).
@@ -196,8 +199,11 @@ function trimLeadingSilence(buffer, turn) {
   return out.buffer;
 }
 
-async function openSocket(url, key) {
-  const resp = await fetch(url, { headers: { Upgrade: "websocket", Authorization: `Token ${key}` } });
+async function openSocket(url, key, timeoutMs = SOCKET_CONNECT_TIMEOUT_MS) {
+  const resp = await fetch(url, {
+    headers: { Upgrade: "websocket", Authorization: `Token ${key}` },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   if (!resp.webSocket) throw new Error(`${resp.status} ${(await resp.text()).slice(0, 160)}`);
   resp.webSocket.accept();
   return resp.webSocket;
@@ -226,6 +232,8 @@ export class VoiceSession extends DurableObject {
     this.tts = null;
     this.ttsReady = null;
     this.voiceDown = false;
+    this.sttReconnects = 0;
+    this.ttsReconnects = 0;
 
     this.turn = null;
     this.turnCount = 0;
@@ -332,6 +340,7 @@ export class VoiceSession extends DurableObject {
     const t0 = Date.now();
     const ws = await openSocket(`${DEEPGRAM}/v1/listen?${STT_PARAMS}`, this.env.DEEPGRAM_API_KEY);
     this.stt = ws;
+    this.sttReconnects = 0;
     this.callLog.record("stt_connect", { data: { ms: Date.now() - t0 } });
     this.sttSentBytes = 0;   // word timestamps restart with every new stream
     this.words = [];
@@ -349,7 +358,12 @@ export class VoiceSession extends DurableObject {
       this.log.error("STT socket closed", { code: e.code, reason: e.reason });
       this.callLog.record("error", { text: `STT socket closed (${e.code}) ${e.reason || ""}`.trim() });
       this.callLog.flushSoon();
-      setTimeout(() => !this.ended && this.connectStt().catch((err) => { this.log.error("STT reconnect failed", err.message); this.alert("speech-to-text is down", err.message); }), 300);
+      if (this.sttReconnects >= MAX_SOCKET_RECONNECTS) {
+        this.alert("speech-to-text reconnect limit reached", `code ${e.code}`);
+        return;
+      }
+      const delay = 300 * Math.pow(2, this.sttReconnects++);
+      setTimeout(() => !this.ended && this.connectStt().catch((err) => { this.log.error("STT reconnect failed", err.message); this.alert("speech-to-text is down", err.message); }), delay);
     });
   }
 
@@ -395,6 +409,7 @@ export class VoiceSession extends DurableObject {
       if (this.ended) { try { ws.close(); } catch {} return null; }
       const connectMs = Date.now() - t0;
       this.tts = ws;
+      this.ttsReconnects = 0;
       this.log.metric("TTS connect", connectMs);
       this.callLog.record("tts_connect", { data: { ms: connectMs } });
       this.setVoiceDown(false);
@@ -405,7 +420,12 @@ export class VoiceSession extends DurableObject {
         this.callLog.record("error", { text: `TTS socket closed (${e.code}) ${e.reason || ""}`.trim() });
         this.callLog.flushSoon();
         this.tts = null;
-        this.connectTts();
+        if (this.ttsReconnects >= MAX_SOCKET_RECONNECTS) {
+          this.setVoiceDown(true, `TTS closed (${e.code})`);
+          return;
+        }
+        const delay = 200 * Math.pow(2, this.ttsReconnects++);
+        setTimeout(() => !this.ended && !this.tts && this.connectTts(), delay);
       });
       return ws;
     }).catch((err) => {
@@ -717,21 +737,51 @@ export class VoiceSession extends DurableObject {
     }
 
     const tools = this.canSearch ? [SEARCH_TOOL, READ_PAGE_TOOL] : [READ_PAGE_TOOL];
-    const messages = [{ role: "system", content: systemPrompt(this.where, { canSearch: this.canSearch }) }, ...this.history, { role: "user", content: turn.user }];
+    // Keep the last 4 tool results untruncated (zero self-gaslighting on follow-ups), compact older ones for speed
+    const toolIdxs = [];
+    this.history.forEach((m, idx) => { if (m.role === "tool") toolIdxs.push(idx); });
+    const compactBefore = toolIdxs.length > 4 ? toolIdxs[toolIdxs.length - 4] : -1;
+    const llmHistory = this.history.map((m, idx) =>
+      m.role === "tool" && idx < compactBefore && typeof m.content === "string" && m.content.length > OLD_TOOL_SUMMARY_CHARS
+        ? { ...m, content: `${m.content.slice(0, OLD_TOOL_SUMMARY_CHARS)}…` }
+        : m,
+    );
+    const messages = [{ role: "system", content: systemPrompt(this.where, { canSearch: this.canSearch }) }, ...llmHistory, { role: "user", content: turn.user }];
     const ask = async (extra = {}) => {
       turn.llmCalled = true;
       this.stats.llmCalls++;
-      const res = await fetch(LLM_URL, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${this.env.CEREBRAS_API_KEY}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: LLM_MODEL, messages, stream: true, temperature: 0.9, reasoning_effort: LLM_REASONING,
-          tools, ...extra,
-        }),
-        signal,
-      });
-      if (!res.ok) throw new Error(`LLM ${res.status}: ${(await res.text()).slice(0, 200)}`);
-      return res;
+      const available = LLM_PROVIDERS.filter((p) => this.env[p.keyEnv]);
+      let lastErr = null;
+      for (let i = 0; i < available.length; i++) {
+        const p = available[i];
+        try {
+          const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(p.timeoutMs)]);
+          const res = await fetch(p.url, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${this.env[p.keyEnv]}`, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              model: p.model, messages, stream: true, temperature: 0.9, reasoning_effort: LLM_REASONING,
+              tools, ...extra,
+            }),
+            signal: reqSignal,
+          });
+          if (!res.ok) throw new Error(`${p.name} ${res.status}: ${(await res.text()).slice(0, 200)}`);
+          if (i > 0) {
+            this.log.info("LLM failover succeeded", { provider: p.name, reason: lastErr?.message });
+            this.callLog.record("llm_failover", { turnId: turn.id, text: `${available[0].name} -> ${p.name}`, data: { reason: lastErr?.message } });
+            this.callLog.flushSoon();
+          }
+          return res;
+        } catch (err) {
+          if (signal.aborted) throw err;
+          lastErr = err;
+          this.log.error("LLM provider failed", { provider: p.name, error: err.message });
+          if (i < available.length - 1) {
+            this.alert(`LLM failover (${p.name} -> ${available[i + 1].name})`, err.message);
+          }
+        }
+      }
+      throw lastErr || new Error("No LLM provider configured");
     };
     const first = await ask();
 

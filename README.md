@@ -76,7 +76,7 @@ LLM and other voices, by server region:
 | Western Europe (AMS) | 65–410 ms | 170–350 ms | 145–175 ms | 130–330 ms | 85–95 ms |
 | US East (ORD) | 180–750 ms | 85–170 ms | 95–105 ms | 85–135 ms | 110–235 ms |
 
-- **Cerebras over Groq.** Both serve the same model. Groq was sometimes faster but had multi-second spikes. Cerebras was steady, which matters more in a live demo.
+- **Cerebras primary, Groq automatic failover.** Both serve Qwen 3.8 27B with the same API shape. Cerebras is steady (Groq had occasional multi-second spikes), so Relay routes to Cerebras first with a 6 s timeout and automatically fails over to Groq on 429/5xx/timeout so calls never stall when a provider degrades.
 - **A short reasoning pass.** With reasoning off, Qwen 3.8 returned an empty reply on half or more of the turns in a multi-turn test, on both Cerebras and Groq. The `low` setting answered every turn and adds about 100 ms. `medium` was no more accurate on questions with a checkable answer, and it sometimes broke the prompt's rules about when to search.
 - **No output limit.** Reasoning counts toward the output limit. An 800-token cap cut the model off before it said anything on about 1 turn in 24, so Relay sets no cap.
 - **Streaming speech-to-text.** The words are already transcribed when you pause, so it beats sending the whole recording to Whisper afterwards. Deepgram's EU endpoint saved another ~140 ms over its global one.
@@ -110,7 +110,7 @@ npx wrangler secret put PERPLEXITY_API_KEY   # optional
 npx wrangler deploy
 ```
 
-If the voice provider fails, the page says so and shows the conversation as text. To get a Telegram message when speech, search or replies fail, also set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+If the voice provider fails, the page says so and shows the conversation as text. Optional `GROQ_API_KEY` enables automatic LLM failover if Cerebras degrades; `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` send failure alerts to Telegram.
 
 ## Files
 

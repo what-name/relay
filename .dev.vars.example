@@ -6,6 +6,9 @@ DEEPGRAM_API_KEY=
 # LLM: https://cloud.cerebras.ai
 CEREBRAS_API_KEY=
 
+# Optional. Automatic LLM failover if Cerebras degrades: https://console.groq.com
+GROQ_API_KEY=
+
 # Optional. Turns on the web search tool: https://www.perplexity.ai/account/api
 PERPLEXITY_API_KEY=
 

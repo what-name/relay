@@ -22,7 +22,7 @@ new_sqlite_classes = ["VoiceSession"]
 [[ratelimits]]
 name = "CALL_LIMITER"
 namespace_id = "1001"
-simple = { limit = 5, period = 60 }
+simple = { limit = 10, period = 60 }
 
 # Optional: full call & turn logging. Create with `wrangler d1 create relay-logs` + apply `schema.sql`,
 # or remove this block to run without persistent call logs.
@@ -37,7 +37,8 @@ enabled = true
 [ai]
 binding = "AI"
 
-# Secrets: DEEPGRAM_API_KEY (speech in and out), CEREBRAS_API_KEY (Qwen LLM)
-#          optional PERPLEXITY_API_KEY (web search tool), TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID (failure alerts)
+# Secrets: DEEPGRAM_API_KEY (speech in and out), CEREBRAS_API_KEY (primary Qwen LLM)
+#          optional GROQ_API_KEY (automatic Qwen LLM failover), PERPLEXITY_API_KEY (web search tool),
+#          TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID (failure alerts)
 #   local:      .dev.vars (see .dev.vars.example)
 #   production: wrangler secret put <NAME>

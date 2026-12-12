@@ -14,14 +14,14 @@ Browser voice AI on Cloudflare Workers + Durable Objects. The goal is the shorte
 ## Rules that aren't obvious from the code
 
 - **Turn-taking.** The browser sends `pause` on the first silent VAD frame and the server starts a turn right away. `resume` drops it; `speech_end` (300 ms of silence) commits it to history. Audio that arrives early waits in the browser until `speech_end`. A `misfire` (too short for the VAD) still gets answered if Deepgram heard 2+ words; that `new_turn` carries `fragment: true`.
-- **LLM.** `reasoning_effort: "low"`: `none` returns empty replies and `medium` tested no better. No `max_completion_tokens`, because reasoning counts toward it and a cap caused silent turns. An empty reply is retried once.
+- **LLM.** `reasoning_effort: "low"`: `none` returns empty replies and `medium` tested no better. No `max_completion_tokens`, because reasoning counts toward it and a cap caused silent turns. An empty reply is retried once. Primary is Cerebras (`qwen-3.8-27b`, 6 s timeout); automatically fails over to Groq (`qwen/qwen3.8-27b`, 8 s timeout) when `GROQ_API_KEY` is set. Older tool results (beyond the last 4) are compacted to 600 chars in LLM context while full history stays in D1.
 - **TTS.** Flux speaks on `Flush` and sends one `SpeechMetadata` per flush. `onTtsMessage` trims dead leading silence (`peak <= 250`, 15 ms pre-roll, 2 ms fade-in) before firing `firstAudio` / `metrics`, and rotates to a fresh pre-warmed socket once a turn completes (or on interruption) because Flux `/v2/speak` accumulates multi-second leading silence across turns on a reused socket. Send whole sentences: token-by-token input hurt the intonation.
 - **Limits.** Call length and LLM-call caps are constants at the top of `voice-session.js`. The LLM counter includes thrown-away drafts and both search passes.
 - **Tools.** When Qwen calls `web_search` or `read_page`, a filler line from `FILLERS` is spoken and flushed at once, the tool runs, and the next LLM pass answers (up to 2 rounds so `web_search` can follow up with `read_page` on a result URL; `tool_choice: "none"` after `read_page` or round 2). Keep search results tight (3 results, 128 tokens per page) and `read_page` capped at 3,500 chars with SSRF filtering.
 
 ## Secrets
 
-`DEEPGRAM_API_KEY` and `CEREBRAS_API_KEY` are required. `PERPLEXITY_API_KEY` turns on search. `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` turn on failure alerts. Locally they live in `.dev.vars` (see `.dev.vars.example`); in production, set them with `wrangler secret put`.
+`DEEPGRAM_API_KEY` and `CEREBRAS_API_KEY` are required. Optional: `GROQ_API_KEY` (automatic LLM failover if Cerebras degrades), `PERPLEXITY_API_KEY` (turns on `web_search`), `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` (failure alerts). Locally they live in `.dev.vars` (see `.dev.vars.example`); in production, set them with `wrangler secret put`.
 
 ## Logs
 

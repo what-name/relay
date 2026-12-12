@@ -22,6 +22,21 @@
 const VAD_POSITIVE = 0.5;
 const VAD_NEGATIVE = 0.35;
 const ECHO_TAIL_MS = 600;   // speakers keep playing a little after Web Audio says it's done
+const CDN_BASES = [
+    {
+        name: 'jsdelivr',
+        ort: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/',
+        vad: 'https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.30/dist/',
+    },
+    {
+        name: 'unpkg',
+        ort: 'https://unpkg.com/onnxruntime-web@1.23.2/dist/',
+        vad: 'https://unpkg.com/@ricky0123/vad-web@0.0.30/dist/',
+    },
+];
+let activeCdn = CDN_BASES[0];
+let everConnected = false;
+let callNoticeReason = null;
 
 let ws = null;
 let audioContext = null;
@@ -61,6 +76,44 @@ let interruptDeferred = false;
 let deferredMuteTime = null;
 
 const $ = (id) => document.getElementById(id);
+
+function showNotice(msg) {
+    const el = $('call-notice');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.classList.toggle('visible', !!msg);
+}
+
+function loadScript(src) {
+    return new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = src;
+        s.onload = resolve;
+        s.onerror = () => reject(new Error(`Failed to load ${src}`));
+        document.head.appendChild(s);
+    });
+}
+
+async function ensureVadLoaded() {
+    if (typeof vad !== 'undefined' && typeof ort !== 'undefined') return;
+    // Primary CDN (cdn.jsdelivr.net) was blocked or slow — fail over to unpkg.com
+    const fallback = CDN_BASES[1];
+    if (typeof ort === 'undefined') await loadScript(`${fallback.ort}ort.js`);
+    if (typeof vad === 'undefined') await loadScript(`${fallback.vad}bundle.min.js`);
+    if (typeof vad === 'undefined') throw new Error('Voice detector scripts unavailable');
+    activeCdn = fallback;
+    reportClientEvent('cdn_failover', { cdn: fallback.name });
+}
+
+function friendlyStartError(stage, error) {
+    const name = error?.name || '';
+    if (stage === 'no_media_devices') return 'Microphone API unavailable in this browser — open relay.nagy.im in Safari or Chrome';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') return 'Microphone access blocked — allow mic permission and try again';
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return 'No microphone found on this device';
+    if (name === 'NotReadableError') return 'Microphone is busy in another app — close it and try again';
+    if (stage === 'mic_vad' || stage === 'vad_load') return 'Voice detector failed to load — check network or content blocker and retry';
+    return 'Could not start call — check mic permission and network, then retry';
+}
 
 function sendJson(msg) {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
@@ -154,11 +207,22 @@ $('main-status').addEventListener('click', function () {
 
 async function startCall() {
     let stage = 'init';
+    everConnected = false;
+    callNoticeReason = null;
+    showNotice('');
     try {
         const statusEl = $('main-status');
         statusEl.textContent = 'CONNECTING';
         statusEl.classList.remove('pre-call');
         $('connection-status').textContent = 'CONNECTING';
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            stage = 'no_media_devices';
+            throw new Error('navigator.mediaDevices.getUserMedia unavailable');
+        }
+
+        stage = 'vad_load';
+        await ensureVadLoaded();
 
         stage = 'audio_context';
         audioContext = new (window.AudioContext || window.webkitAudioContext)();
@@ -170,15 +234,15 @@ async function startCall() {
         });
 
         stage = 'mic_vad';
-        vadInstance = await vad.MicVAD.new({
+        const createVad = (cdn) => vad.MicVAD.new({
             model: 'v5',                 // 32 ms frames (legacy model uses 96 ms)
             stream: mediaStream,
             positiveSpeechThreshold: VAD_POSITIVE,
             negativeSpeechThreshold: VAD_NEGATIVE,
             redemptionMs: 300,           // silence needed before we treat the turn as finished
             minSpeechMs: 200,
-            onnxWASMBasePath: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/',
-            baseAssetPath: 'https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.30/dist/',
+            onnxWASMBasePath: cdn.ort,
+            baseAssetPath: cdn.vad,
             onSpeechStart: () => {
                 isSpeechActive = true;
                 speechIsReal = false;
@@ -282,6 +346,17 @@ async function startCall() {
                 sendJson({ type: 'speech_end' });
             },
         });
+        try {
+            vadInstance = await createVad(activeCdn);
+        } catch (firstErr) {
+            if (activeCdn === CDN_BASES[0]) {
+                activeCdn = CDN_BASES[1];
+                reportClientEvent('cdn_wasm_failover', { message: String(firstErr?.message || firstErr) });
+                vadInstance = await createVad(activeCdn);
+            } else {
+                throw firstErr;
+            }
+        }
         vadInstance.start();
 
         stage = 'websocket';
@@ -290,9 +365,11 @@ async function startCall() {
         ws.binaryType = 'arraybuffer';
 
         ws.onopen = () => {
+            everConnected = true;
             isConnected = true;
             gateOpen = true; // let the greeting play
             awaitingNewTurn = false;
+            showNotice('');
             if (audioContext && audioContext.state === 'suspended') audioContext.resume().catch(() => {});
 
             const track = mediaStream?.getAudioTracks?.()[0];
@@ -378,6 +455,12 @@ async function startCall() {
                 $('cc-toggle').classList.add('on');
             } else if (data.type === 'voice_up') {
                 $('voice-banner').classList.remove('visible');
+            } else if (data.type === 'limit_reached') {
+                callNoticeReason = data.reason === 'duration'
+                    ? 'Demo ended — 10-minute call limit reached'
+                    : 'Demo ended — per-call turn limit reached';
+            } else if (data.type === 'idle_hangup') {
+                callNoticeReason = 'Call ended after 90s of silence';
             } else if (data.type === 'error') {
                 console.error('[Relay]', data.message);
             }
@@ -388,8 +471,13 @@ async function startCall() {
             reportClientEvent('ws_error', { connected: isConnected });
         };
         ws.onclose = (ev) => {
-            if (!isEndingCall && ev && ev.code !== 1000) {
-                reportClientEvent('ws_closed_unexpected', { code: ev.code, reason: ev.reason || null, wasClean: !!ev.wasClean });
+            if (!isEndingCall) {
+                if (!everConnected) {
+                    callNoticeReason = 'Could not connect — network may block WebSockets or rate limit hit. Try again in a moment.';
+                }
+                if (ev && ev.code !== 1000) {
+                    reportClientEvent('ws_closed_unexpected', { code: ev.code, reason: ev.reason || null, wasClean: !!ev.wasClean, everConnected });
+                }
             }
             endCall();
         };
@@ -397,6 +485,7 @@ async function startCall() {
     } catch (error) {
         console.error('Failed to start call:', error);
         reportClientEvent('call_start_failed', { stage, name: error?.name || null, message: String(error?.message || error) });
+        showNotice(friendlyStartError(stage, error));
         const statusEl = $('main-status');
         statusEl.textContent = 'START CALL';
         statusEl.classList.add('pre-call');
@@ -556,6 +645,10 @@ async function endCall() {
     deferredMuteTime = null;
 
     vizShutdown();
+    if (callNoticeReason) {
+        showNotice(callNoticeReason);
+        callNoticeReason = null;
+    }
     isEndingCall = false;
 }
 
