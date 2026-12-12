@@ -919,7 +919,18 @@ export class VoiceSession extends DurableObject {
       );
       const isLastRound = round === MAX_TOOL_ROUNDS - 1;
       pass = await stream(await ask(isLastRound ? { tool_choice: "none" } : {}));
+      if (!turn.cancelled && !pass.text && !pass.calls.length) {
+        this.log.error("LLM returned an empty post-tool reply, asking again", { id: turn.id, round });
+        this.callLog.record("llm_empty_retry", { turnId: turn.id, data: { round, postTool: true } });
+        pass = await stream(await ask({ tool_choice: "none" }));
+      }
       if (turn.cancelled) return;
+      if (!pass.text && !pass.calls.length) {
+        const fallback = "Looks like that didn't come back cleanly — want me to try another way?";
+        turn.reply = `${turn.reply.trimEnd()} ${fallback}`;
+        pass.text = fallback;
+        speak(fallback);
+      }
     }
     speak(pending);
     flush();
@@ -1090,7 +1101,7 @@ export class VoiceSession extends DurableObject {
     this.log.error("Read page failed", { url: targetUrl, errors });
     this.callLog.record("tool_error", { turnId, text: errors.join(", "), data: { name: "read_page", url: targetUrl, errors } });
     this.callLog.flushSoon();
-    return "Couldn't read that page right now. Tell the caller plainly.";
+    return `Couldn't read that page (${errors.join(", ")}). Tell the caller plainly and offer a web search instead.`;
   }
 
   // ---------------------------------------------------------------- Lifecycle
