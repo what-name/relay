@@ -42,6 +42,7 @@ let activeAudioSources = [];
 // Speculative gate: audio that arrives before the user has finished is held here
 let speculativeBuffer = [];
 let gateOpen = false;
+let awaitingNewTurn = false;  // drops stale tail audio from a prior turn until server sends new_turn
 
 // Turn-taking + latency
 let isSpeechActive = false;
@@ -110,13 +111,17 @@ function executeInterrupt() {
     currentState = 'human';
     targetAmplitude = 0.6;
     gateOpen = false;
+    awaitingNewTurn = true;
     speculativeBuffer = [];
     stopAllAudio();
     sendJson({ type: 'interrupt' });
 }
 
 function stopAllAudio() {
-    activeAudioSources.forEach(source => { try { source.stop(); } catch (e) {} });
+    activeAudioSources.forEach(source => {
+        source.onended = null; // prevent stopped sources from racing with the next turn's playback state
+        try { source.stop(); } catch (e) {}
+    });
     activeAudioSources = [];
     isPlaying = false;
     nextScheduledTime = 0;
@@ -175,6 +180,9 @@ async function startCall() {
                     // Only real speech starts a turn, and not while echo is being verified
                     if (speechIsReal && !interruptDeferred) {
                         pauseSent = true;
+                        awaitingNewTurn = true;
+                        gateOpen = false;
+                        speculativeBuffer = [];
                         sendJson({ type: 'pause' });
                     }
                 } else if (probs.isSpeech >= VAD_POSITIVE && silenceStart !== null) {
@@ -219,16 +227,22 @@ async function startCall() {
                     speculativeBuffer = [];
                 }
 
+                const hadPause = pauseSent;
                 turnSilenceStart = silenceStart ?? performance.now();
                 measuredThisTurn = false;
                 pauseSent = false;
 
-                // Open the gate: anything already generated plays immediately
+                // Open the gate: anything generated for THIS turn plays immediately.
+                // If no pause was sent yet, wait for the server's new_turn so tail chunks from a prior turn are ignored.
                 gateOpen = true;
-                const buffered = speculativeBuffer;
+                if (!hadPause) {
+                    awaitingNewTurn = true;
+                    speculativeBuffer = [];
+                }
+                const buffered = awaitingNewTurn ? [] : speculativeBuffer;
                 speculativeBuffer = [];
                 buffered.forEach(chunk => playAudio(chunk));
-                if (buffered.length === 0 && activeAudioSources.length === 0) {
+                if (buffered.length === 0 && !isPlaying) {
                     currentState = 'idle';
                     targetAmplitude = 0.1;
                 }
@@ -244,6 +258,7 @@ async function startCall() {
         ws.onopen = () => {
             isConnected = true;
             gateOpen = true; // let the greeting play
+            awaitingNewTurn = false;
 
             micAnalyserNode = audioContext.createAnalyser();
             micAnalyserNode.fftSize = 512;
@@ -271,6 +286,7 @@ async function startCall() {
 
         ws.onmessage = (event) => {
             if (event.data instanceof ArrayBuffer) {
+                if (awaitingNewTurn) return;
                 if (gateOpen) playAudio(event.data);
                 else speculativeBuffer.push(event.data);
                 return;
@@ -279,16 +295,20 @@ async function startCall() {
             try { data = JSON.parse(event.data); } catch { return; }
 
             if (data.type === 'new_turn') {
+                if (!data.cancelled) awaitingNewTurn = false;
                 speculativeBuffer = [];
                 serverMetrics = null;
                 if (data.fragment && misfireAt !== null) {
                     turnSilenceStart = misfireAt;
                     measuredThisTurn = false;
+                    gateOpen = true;
                 }
                 if (gateOpen) {
                     stopAllAudio();
-                    currentState = 'idle';
-                    targetAmplitude = 0.1;
+                    if (!isSpeechActive) {
+                        currentState = 'idle';
+                        targetAmplitude = 0.1;
+                    }
                 }
             } else if (data.type === 'metrics') {
                 serverMetrics = data;
@@ -331,6 +351,9 @@ function resolveEcho() {
     if (isPlaying) {
         currentState = 'ai';
         targetAmplitude = 0.5;
+    } else {
+        currentState = 'idle';
+        targetAmplitude = 0.1;
     }
 }
 
@@ -344,9 +367,15 @@ function startAudioCapture() {
     processor.onaudioprocess = (e) => {
         if (!ws || ws.readyState !== WebSocket.OPEN) return;
         const input = e.inputBuffer.getChannelData(0);
-        const out = new Int16Array(Math.floor(input.length / ratio));
-        for (let i = 0; i < out.length; i++) {
-            const s = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)]));
+        const outLen = Math.floor(input.length / ratio);
+        const out = new Int16Array(outLen);
+        // Box-average decimation to 16 kHz avoids nearest-neighbor aliasing on 44.1/48 kHz phone mics
+        for (let i = 0; i < outLen; i++) {
+            const start = Math.floor(i * ratio);
+            const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+            let sum = 0;
+            for (let j = start; j < end; j++) sum += input[j];
+            const s = Math.max(-1, Math.min(1, sum / (end - start)));
             out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
         }
         ws.send(out.buffer);
@@ -366,14 +395,17 @@ function playAudio(arrayBuffer) {
     const audioBuffer = audioContext.createBuffer(1, float32.length, 24000);
     audioBuffer.getChannelData(0).set(float32);
 
-    currentState = 'ai';
-    targetAmplitude = 0.5;
+    // Don't flash back to AI (blue) while muted for an active human interrupt check
+    if (!interruptDeferred) {
+        currentState = 'ai';
+        targetAmplitude = 0.5;
+    }
 
     const now = audioContext.currentTime;
     const startTime = Math.max(now, nextScheduledTime);
 
     // Latency for this turn: user's first silent frame → this audio starts playing
-    if (!measuredThisTurn && turnSilenceStart !== null) {
+    if (!measuredThisTurn && turnSilenceStart !== null && !awaitingNewTurn) {
         measuredThisTurn = true;
         const heardMs = performance.now() + (startTime - now) * 1000 - turnSilenceStart;
         showLatency(heardMs, serverMetrics);
@@ -392,12 +424,14 @@ function playAudio(arrayBuffer) {
     source.onended = () => {
         const i = activeAudioSources.indexOf(source);
         if (i > -1) activeAudioSources.splice(i, 1);
-        // Only go idle if the AI finished on its own (an interrupt already set the state)
-        if (currentState === 'ai' && activeAudioSources.length === 0 && audioContext && audioContext.currentTime >= nextScheduledTime - 0.01) {
+        // Always keep isPlaying accurate even if currentState is currently 'human' (e.g. during an interrupt check)
+        if (activeAudioSources.length === 0 && audioContext && audioContext.currentTime >= nextScheduledTime - 0.01) {
             isPlaying = false;
             playbackEndedAt = performance.now();
-            currentState = 'idle';
-            targetAmplitude = 0.1;
+            if (currentState === 'ai') {
+                currentState = 'idle';
+                targetAmplitude = 0.1;
+            }
         }
     };
 }
@@ -437,6 +471,7 @@ async function endCall() {
 
     speculativeBuffer = [];
     gateOpen = false;
+    awaitingNewTurn = false;
     isConnected = false;
     isSpeechActive = false;
     pauseSent = false;

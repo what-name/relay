@@ -4,8 +4,10 @@ Browser voice AI on Cloudflare Workers + Durable Objects. The goal is the shorte
 
 ## Layout
 
-- `src/worker.js`: serves `frontend/` and sends `/ws` to a new `VoiceSession` Durable Object, pinned with `get(id, { locationHint: "weur" })`.
-- `src/voice-session.js`: one call. Deepgram Nova-3 streaming STT, Cerebras Qwen 3.8 27B, Deepgram Flux TTS, the `web_search` tool (Perplexity), turn state, metrics, Telegram alerts.
+- `src/worker.js`: serves `frontend/` (with `Accept: text/markdown` → `/index.md` and `/llms.txt`) and sends `/ws` to a new `VoiceSession` Durable Object, pinned with `get(id, { locationHint: "weur" })`.
+- `src/voice-session.js`: one call. Deepgram Nova-3 streaming STT, Cerebras Qwen 3.8 27B, Deepgram Flux TTS, the `web_search` (Perplexity) and `read_page` (direct `Accept: text/markdown` → Cloudflare Workers AI `toMarkdown()` → `r.jina.ai`/`markdown.new` fallback) tools, turn state, metrics, Telegram alerts.
+- `src/call-log.js`: non-blocking D1 call logger (`LOGS_DB` binding, optional) that batches every turn, sentence, tool call/result, reasoning pass, timing, and error via `ctx.waitUntil`.
+- `scripts/logs.mjs`: CLI reader for persisted D1 call logs (`node scripts/logs.mjs`, `node scripts/logs.mjs latest`, `--all`, `--local`).
 - `src/persona.js`: system prompt and greeting.
 - `frontend/app.js`: mic capture, Silero VAD v5, buffered playback, latency display. Its header comment documents the turn-taking messages.
 
@@ -13,9 +15,9 @@ Browser voice AI on Cloudflare Workers + Durable Objects. The goal is the shorte
 
 - **Turn-taking.** The browser sends `pause` on the first silent VAD frame and the server starts a turn right away. `resume` drops it; `speech_end` (300 ms of silence) commits it to history. Audio that arrives early waits in the browser until `speech_end`. A `misfire` (too short for the VAD) still gets answered if Deepgram heard 2+ words; that `new_turn` carries `fragment: true`.
 - **LLM.** `reasoning_effort: "low"`: `none` returns empty replies and `medium` tested no better. No `max_completion_tokens`, because reasoning counts toward it and a cap caused silent turns. An empty reply is retried once.
-- **TTS.** Flux speaks only after a `Flush` and sends one `SpeechMetadata` per flush. A turn's voice is finished when every flush has its `SpeechMetadata`; until then an interruption replaces the socket so old audio can't leak into the next turn. Send whole sentences: token-by-token input hurt the intonation.
+- **TTS.** Flux speaks on `Flush` and sends one `SpeechMetadata` per flush. `onTtsMessage` trims dead leading silence (`peak <= 250`, 15 ms pre-roll, 2 ms fade-in) before firing `firstAudio` / `metrics`, and rotates to a fresh pre-warmed socket once a turn completes (or on interruption) because Flux `/v2/speak` accumulates multi-second leading silence across turns on a reused socket. Send whole sentences: token-by-token input hurt the intonation.
 - **Limits.** Call length and LLM-call caps are constants at the top of `voice-session.js`. The LLM counter includes thrown-away drafts and both search passes.
-- **Search.** When Qwen calls `web_search`, a filler line from `FILLERS` is spoken and flushed at once, the search runs, and a second LLM pass (`tool_choice: "none"`) answers. Keep results tight (3 results, 128 tokens per page).
+- **Tools.** When Qwen calls `web_search` or `read_page`, a filler line from `FILLERS` is spoken and flushed at once, the tool runs, and the next LLM pass answers (up to 2 rounds so `web_search` can follow up with `read_page` on a result URL; `tool_choice: "none"` after `read_page` or round 2). Keep search results tight (3 results, 128 tokens per page) and `read_page` capped at 3,500 chars with SSRF filtering.
 
 ## Secrets
 
@@ -23,8 +25,17 @@ Browser voice AI on Cloudflare Workers + Durable Objects. The goal is the shorte
 
 ## Logs
 
+Full persistent per-call logs (untruncated transcripts, sentences, tool calls + results, reasoning, timings, errors) live in the `relay-logs` D1 database:
+
+```bash
+node scripts/logs.mjs          # recent calls
+node scripts/logs.mjs latest   # full transcript + events for the latest call (--all for raw VAD ticks)
+```
+
+Live tail:
+
 ```bash
 npx wrangler tail --format=json --search VoiceSession 2>/dev/null | jq -r --unbuffered '.logs[]? | .message | map(tostring) | join(" ")'
 ```
 
-Keep `--search`: the mic sends ~50 frames a second, and without a filter `wrangler tail` samples events and drops log lines. A deploy disconnects the tail, so restart it afterwards. Each turn logs `⏱ STT`, `⏱ LLM first sentence`, `⏱ Web search` (when used), `⏱ First audio (server)` and `⏱ Caller heard first audio`; each call ends with a `Call summary` line.
+Keep `--search`: the mic sends ~50 frames a second, and without a filter `wrangler tail` samples events and drops log lines. A deploy disconnects the tail, so restart it afterwards. Each turn logs `⏱ STT`, `⏱ LLM first sentence`, `⏱ Web search` / `⏱ Read page` (when used), `⏱ First audio (server)` and `⏱ Caller heard first audio`; each call ends with a `Call summary` line.

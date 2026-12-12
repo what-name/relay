@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { Logger } from "./logger.js";
+import { CallLog } from "./call-log.js";
 import { systemPrompt, GREETING } from "./persona.js";
 
 // Speech in and out both run on Deepgram's EU endpoint, next to the Durable Object in Western Europe.
@@ -17,19 +18,37 @@ const LLM_URL = "https://api.cerebras.ai/v1/chat/completions";
 const LLM_MODEL = "qwen-3.8-27b";
 const LLM_REASONING = "low";
 
-// One tool: web search. Perplexity's Search API answered in 260–470 ms with fresh, dated results.
-// Three results with short snippets keep the second LLM pass fast (~1.5k characters of context).
+// Tools: Perplexity Search API (~200 ms, dated snippets) + native Cloudflare page reader
+// (Tier 1: direct Accept: text/markdown, Tier 2: Workers AI toMarkdown() on HTML, Tier 3: r.jina.ai / markdown.new fallback).
 const SEARCH_URL = "https://api.perplexity.ai/search";
 const SEARCH_RESULTS = 3;
 const SEARCH_TOKENS_PER_PAGE = 128;
-const TOOLS = [{
+const DIRECT_FETCH_TIMEOUT_MS = 5000;
+const PAGE_READERS = [
+  { name: "r.jina.ai", build: (u) => `https://r.jina.ai/${u}`, timeoutMs: 7000 },
+  { name: "markdown.new", build: (u) => `https://markdown.new/${u}`, timeoutMs: 7000 },
+];
+const PAGE_MAX_CHARS = 3500;
+const HISTORY_TOOL_MAX_CHARS = 3500; // match PAGE_MAX_CHARS so follow-up turns keep every fact the model just read
+const PAGE_HTML_MAX_BYTES = 512 * 1024;
+const MAX_TOOL_ROUNDS = 2;
+
+const SEARCH_TOOL = {
   type: "function",
   function: {
     name: "web_search",
-    description: "Search the web for current facts: news, weather, scores, prices, recent events, or anything you're unsure of.",
+    description: "Search the web for current facts: news, weather, scores, prices, places, recent events, or anything you're unsure of.",
     parameters: { type: "object", properties: { query: { type: "string", description: "Short search query" } }, required: ["query"] },
   },
-}];
+};
+const READ_PAGE_TOOL = {
+  type: "function",
+  function: {
+    name: "read_page",
+    description: "Read the markdown content of a public webpage URL. Use when the caller mentions a specific website or URL, or asks for details a web_search snippet did not include.",
+    parameters: { type: "object", properties: { url: { type: "string", description: "Public http(s) URL to read (e.g. https://nagy.im or a URL from web_search)" } }, required: ["url"] },
+  },
+};
 // Spoken the moment the model decides to search, so the caller isn't left in silence. Hardcoded on purpose:
 // the model only returns a tool call here, and asking it for a line first would cost a round trip.
 const FILLERS = [
@@ -49,15 +68,50 @@ const FILLERS = [
 const SENTENCE = /^([\s\S]*?(?<!\.)[.!?]["'”’)\]]?)\s+([\s\S]*)$/;   // ". ! ?" + space ends a sentence; "..." doesn't
 
 const MIC_BYTES_PER_SEC = 16000 * 2;    // client sends 16 kHz mono s16le
-const PREROLL_SEC = 0.3;                // words up to 300 ms before VAD fired still count, so the first word survives
+const TTS_SAMPLE_RATE = 24000;          // Deepgram Flux linear16 PCM
+const TTS_SILENCE_THRESHOLD = 250;      // -42 dBFS; Flux dead leading silence peaks at ~16–80, speech at ~15k–28k
+const TTS_PREROLL_SAMPLES = 360;        // 15 ms before first audible sample so soft consonants aren't clipped
+const TTS_FADE_SAMPLES = 48;            // 2 ms fade-in on trimmed chunks to prevent any click
+const PREROLL_SEC = 0.5;                // words up to 500 ms before VAD fired still count, preventing clipped opening words outdoors
 const FRAGMENT_HOLD_MS = 1500;          // a too-short fragment ("uh, I'd") still counts if the sentence continues this soon
 const FINALIZE_TIMEOUT_MS = 700;
 const IDLE_HANGUP_MS = 90_000;          // forgotten tabs stop streaming mic audio
 const MAX_CALL_MS = 10 * 60_000;        // a call ends after 10 minutes, to protect API credits
 const MAX_LLM_CALLS = 60;               // ...or after 60 LLM calls (speculative drafts and both search passes count)
 
-// Yields content tokens from an OpenAI-style SSE stream and collects any tool calls into `calls`
-async function* sseTokens(body, calls) {
+// Reject non-http(s), loopback, private/link-local IPs, and reader self-loops before fetching a page
+function normalizePublicUrl(raw) {
+  if (typeof raw !== "string") return null;
+  let str = raw.trim();
+  if (!str) return null;
+  if (!/^https?:\/\//i.test(str)) str = `https://${str}`;
+  let u;
+  try { u = new URL(str); } catch { return null; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  const host = u.hostname.toLowerCase().replace(/\.$/, "");
+  if (!host || !host.includes(".") || host.startsWith("[")) return null;
+  if (host === "markdown.new" || host === "r.jina.ai") return null;
+  if (/\.(local|internal|localhost|home\.arpa)$/.test(host)) return null;
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)) {
+      return null;
+    }
+  }
+  return u.toString();
+}
+
+function isUnusablePage(text) {
+  const s = text.trim();
+  if (s.length < 80) return true;
+  if (/^(error|403 forbidden|404 not found|access denied)\b/i.test(s) && s.length < 400) return true;
+  if (/just a moment\.\.\.|enable javascript and cookies to continue|verify you are human/i.test(s) && s.length < 800) return true;
+  return false;
+}
+
+// Yields content tokens from an OpenAI-style SSE stream and collects tool calls and optional reasoning
+async function* sseTokens(body, calls, meta = null) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
@@ -78,6 +132,8 @@ async function* sseTokens(body, calls) {
           call.name += tc.function?.name || "";
           call.args += tc.function?.arguments || "";
         }
+        const thought = delta?.reasoning || delta?.reasoning_content;
+        if (thought && meta) meta.reasoning += thought;
         if (delta?.content) yield delta.content;
       }
     }
@@ -95,6 +151,50 @@ function looksLikeEcho(heard, lastReply) {
   return w.filter((x) => said.has(x)).length / w.length >= 0.75;
 }
 
+// Strip dead leading digital silence from a turn's opening 24 kHz s16le PCM chunks so speech starts immediately
+// and latency metrics reflect first audible voice rather than silent preamble.
+function trimLeadingSilence(buffer, turn) {
+  const usableBytes = buffer.byteLength & ~1;
+  if (usableBytes === 0) return null;
+  const samples = new Int16Array(buffer, 0, usableBytes / 2);
+  let firstAudible = -1;
+  for (let i = 0; i < samples.length; i++) {
+    if (samples[i] > TTS_SILENCE_THRESHOLD || samples[i] < -TTS_SILENCE_THRESHOLD) {
+      firstAudible = i;
+      break;
+    }
+  }
+  if (firstAudible === -1) {
+    turn.trimmedSilenceMs += (samples.length / TTS_SAMPLE_RATE) * 1000;
+    const keep = Math.min(samples.length, TTS_PREROLL_SAMPLES);
+    turn.silentTail = samples.slice(samples.length - keep);
+    return null;
+  }
+
+  let out;
+  if (firstAudible >= TTS_PREROLL_SAMPLES) {
+    const start = firstAudible - TTS_PREROLL_SAMPLES;
+    turn.trimmedSilenceMs += (start / TTS_SAMPLE_RATE) * 1000;
+    out = samples.slice(start);
+  } else {
+    const tail = turn.silentTail;
+    const need = TTS_PREROLL_SAMPLES - firstAudible;
+    const take = tail ? Math.min(tail.length, need) : 0;
+    if (take > 0) {
+      turn.trimmedSilenceMs = Math.max(0, turn.trimmedSilenceMs - (take / TTS_SAMPLE_RATE) * 1000);
+      out = new Int16Array(take + samples.length);
+      out.set(tail.subarray(tail.length - take), 0);
+      out.set(samples, take);
+    } else {
+      out = samples.slice();
+    }
+  }
+  turn.silentTail = null;
+  const fade = Math.min(TTS_FADE_SAMPLES, out.length);
+  for (let i = 0; i < fade; i++) out[i] = Math.round((out[i] * i) / fade);
+  return out.buffer;
+}
+
 async function openSocket(url, key) {
   const resp = await fetch(url, { headers: { Upgrade: "websocket", Authorization: `Token ${key}` } });
   if (!resp.webSocket) throw new Error(`${resp.status} ${(await resp.text()).slice(0, 160)}`);
@@ -105,7 +205,8 @@ async function openSocket(url, key) {
 export class VoiceSession extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.log = new Logger("VoiceSession");
+    this.callId = ctx.id.toString();
+    this.log = new Logger(`VoiceSession:${this.callId.slice(0, 8)}`);
     this.client = null;
     this.ended = false;
     this.history = [];
@@ -128,6 +229,7 @@ export class VoiceSession extends DurableObject {
     this.turn = null;
     this.turnCount = 0;
     this.startedAt = Date.now();
+    this.callLog = new CallLog(ctx, env.LOGS_DB, this.callId, this.startedAt, this.log);
     // Per-call accounting, logged when the call ends. "dropped" = speculative turns thrown away because the caller kept talking.
     this.stats = { pauses: 0, resumes: 0, used: 0, dropped: 0, interrupted: 0, finalizes: 0, llmCalls: 0, ttsChars: 0, droppedLlmCalls: 0, droppedTtsChars: 0 };
     this.idleTimer = null;
@@ -162,17 +264,23 @@ export class VoiceSession extends DurableObject {
       .catch(() => {});
 
     await Promise.all([
-      this.connectStt().catch((e) => { this.log.error("STT connect failed", e.message); this.alert("speech-to-text is down", e.message); }),
+      this.connectStt().catch((e) => {
+        this.log.error("STT connect failed", e.message);
+        this.callLog.record("error", { text: `STT connect failed: ${e.message}` });
+        this.alert("speech-to-text is down", e.message);
+      }),
       this.connectTts(),
       located,
     ]);
-    this.log.info("Session started", this.where);
+    const userAgent = request.headers.get("User-Agent") || "";
+    this.log.info("Session started", { callId: this.callId, ...this.where, canSearch: this.canSearch });
+    this.callLog.start({ ...this.where, userAgent });
     this.resetIdle();
     this.maxCallTimer = setTimeout(() => {
       this.log.info("Max call duration reached");
       this.send({ type: "limit_reached", reason: "duration" });
       this.client?.close(1000, "limit");
-      this.cleanup();
+      this.cleanup("max_duration");
     }, MAX_CALL_MS);
     this.greet();
 
@@ -192,6 +300,8 @@ export class VoiceSession extends DurableObject {
     if (this.alerted.has(kind)) return;
     this.alerted.add(kind);
     const { TELEGRAM_BOT_TOKEN: token, TELEGRAM_CHAT_ID: chat } = this.env;
+    this.callLog.record("alert", { turnId: this.turn?.id, text: `${kind}: ${detail}` });
+    this.callLog.flushSoon();
     if (!token || !chat) return;
     const text = `Relay: ${kind}\n${String(detail).slice(0, 300)}\n${new Date().toISOString()} · caller ${this.where.city}, server ${this.where.server}`;
     fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
@@ -207,7 +317,7 @@ export class VoiceSession extends DurableObject {
       this.log.info("Idle hang-up");
       this.send({ type: "idle_hangup" });
       this.client?.close(1000, "idle");
-      this.cleanup();
+      this.cleanup("idle_hangup");
     }, IDLE_HANGUP_MS);
   }
 
@@ -230,6 +340,8 @@ export class VoiceSession extends DurableObject {
     ws.addEventListener("close", (e) => {
       if (ws !== this.stt || this.ended) return;
       this.log.error("STT socket closed", { code: e.code, reason: e.reason });
+      this.callLog.record("error", { text: `STT socket closed (${e.code}) ${e.reason || ""}`.trim() });
+      this.callLog.flushSoon();
       setTimeout(() => !this.ended && this.connectStt().catch((err) => { this.log.error("STT reconnect failed", err.message); this.alert("speech-to-text is down", err.message); }), 300);
     });
   }
@@ -270,21 +382,29 @@ export class VoiceSession extends DurableObject {
   // ---------------------------------------------------------------- TTS (Deepgram Flux TTS, streaming)
 
   connectTts() {
+    const t0 = Date.now();
     const url = `${DEEPGRAM}/v2/speak?model=${TTS_MODEL}&encoding=linear16&sample_rate=24000&speed=${TTS_SPEED}`;
     const ready = openSocket(url, this.env.DEEPGRAM_API_KEY).then((ws) => {
       if (this.ended) { try { ws.close(); } catch {} return null; }
+      const connectMs = Date.now() - t0;
       this.tts = ws;
+      this.log.metric("TTS connect", connectMs);
+      this.callLog.record("tts_connect", { data: { ms: connectMs } });
       this.setVoiceDown(false);
       ws.addEventListener("message", (event) => this.onTtsMessage(ws, event));
       ws.addEventListener("close", (e) => {
         if (ws !== this.tts || this.ended) return;
         this.log.error("TTS socket closed", { code: e.code, reason: e.reason });
+        this.callLog.record("error", { text: `TTS socket closed (${e.code}) ${e.reason || ""}`.trim() });
+        this.callLog.flushSoon();
         this.tts = null;
         this.connectTts();
       });
       return ws;
     }).catch((err) => {
       this.log.error("TTS connect failed", err.message);
+      this.callLog.record("error", { text: `TTS connect failed: ${err.message}` });
+      this.callLog.flushSoon();
       this.setVoiceDown(true, err.message);
       return null;
     });
@@ -299,17 +419,29 @@ export class VoiceSession extends DurableObject {
       let d;
       try { d = JSON.parse(event.data); } catch { return; }
       // One SpeechMetadata per Flush, sent when that speech's audio is complete
-      if (d.type === "SpeechMetadata" && turn?.ttsSocket === ws) turn.speechesDone++;
+      if (d.type === "SpeechMetadata" && turn?.ttsSocket === ws) {
+        turn.speechesDone++;
+        this.maybeRotateTts(turn);
+      }
       if (d.type === "Error") {
         this.log.error("TTS error", d);
+        this.callLog.record("error", { turnId: turn?.id, text: `TTS error: ${d.description || d.message || JSON.stringify(d)}` });
+        this.callLog.flushSoon();
         this.setVoiceDown(true, d.description || d.message || "TTS error");
       }
       return;
     }
     if (ws !== this.tts || !turn || turn.ttsSocket !== ws || turn.cancelled) return;
 
+    let audio = event.data;
+    if (!turn.voiceStarted) {
+      audio = trimLeadingSilence(audio, turn);
+      if (!audio) return; // dead leading silence: drop before starting metrics or playback
+      turn.voiceStarted = true;
+    }
+
     if (!turn.firstAudio) {
-      // Metrics go out before the first chunk so the client can show them the moment audio starts
+      // Metrics go out right before the first audible chunk so the HUD matches what the caller hears
       turn.firstAudio = Date.now();
       const m = {
         type: "metrics",
@@ -318,10 +450,24 @@ export class VoiceSession extends DurableObject {
         tts: turn.firstAudio - turn.tFirstText,
         server: turn.firstAudio - turn.t0,
       };
+      const trimmedMs = Math.round(turn.trimmedSilenceMs);
       this.send(m);
-      this.log.metric("First audio (server)", m.server, m);
+      this.log.metric("First audio (server)", m.server, trimmedMs ? { ...m, trimmedMs } : m);
+      this.callLog.record("first_audio_server", { turnId: turn.id, data: trimmedMs ? { ...m, trimmedMs } : m });
     }
-    this.send(event.data);
+    this.send(audio);
+  }
+
+  // Deepgram Flux accumulates multi-second leading silence when a socket is reused across multiple turns.
+  // Once a turn's final Flush finishes, close that socket and pre-warm a fresh one while the caller talks.
+  maybeRotateTts(turn) {
+    if (!turn || turn.cancelled || !turn.done || turn.flushes === 0) return;
+    if (turn.speechesDone < turn.flushes) return;
+    if (!turn.ttsSocket || turn.ttsSocket !== this.tts || this.ended) return;
+    const old = this.tts;
+    this.tts = null;
+    try { old.close(); } catch {}
+    this.connectTts();
   }
 
   // Tell the browser when the voice is unavailable so it can fall back to captions instead of going silent
@@ -329,6 +475,8 @@ export class VoiceSession extends DurableObject {
     if (down === this.voiceDown) return;
     this.voiceDown = down;
     this.send({ type: down ? "voice_down" : "voice_up", reason });
+    this.callLog.record(down ? "voice_down" : "voice_up", { turnId: this.turn?.id, text: reason || null });
+    this.callLog.flushSoon();
     if (down) {
       this.log.error("Voice offline", { reason });
       this.alert("voice is offline", reason);
@@ -345,12 +493,14 @@ export class VoiceSession extends DurableObject {
 
     switch (data.type) {
       case "interrupt":      // user started talking while the AI was speaking or thinking
+        this.callLog.record("client_interrupt", { turnId: this.turn?.id });
         this.cancelTurn();
         break;
       case "speech_start": {
         this.utterance++;
         this.echoRisk = !!data.echoRisk;
         this.inUtterance = true;
+        this.callLog.record("speech_start", { data: { utterance: this.utterance, echoRisk: this.echoRisk } });
         // A misfired fragment just before this still belongs to the sentence
         const resumesFragment = this.holdUntil > Date.now() && this.heldStartSec != null;
         this.uttStartSec = resumesFragment ? this.heldStartSec : Math.max(0, this.streamSec() - PREROLL_SEC);
@@ -361,16 +511,19 @@ export class VoiceSession extends DurableObject {
       }
       case "pause":          // VAD saw silence: start the whole pipeline speculatively
         this.stats.pauses++;
+        this.callLog.record("pause", { data: { utterance: this.utterance } });
         if (this.inUtterance) this.startTurn(false);
         break;
       case "resume":         // user kept talking: throw the speculative turn away
         this.stats.resumes++;
+        this.callLog.record("resume", { turnId: this.turn?.id, data: { utterance: this.utterance } });
         if (this.turn && this.turn.utterance === this.utterance && !this.turn.committed) {
           this.cancelTurn();
-          this.send({ type: "new_turn" });
+          this.send({ type: "new_turn", cancelled: true });
         }
         break;
       case "speech_end":     // VAD confirmed the user is done: commit (or start, if no pause came through)
+        this.callLog.record("speech_end", { turnId: this.turn?.id, data: { utterance: this.utterance } });
         if (this.turn && this.turn.utterance === this.utterance && !this.turn.cancelled) {
           this.turn.committed = true;
           this.saveTurn(this.turn);
@@ -381,6 +534,7 @@ export class VoiceSession extends DurableObject {
         break;
       case "speech_cancel":  // too short to be speech, or our own voice echoing back
         this.log.info("Speech discarded", { reason: data.reason });
+        this.callLog.record("speech_cancel", { data: { reason: data.reason, utterance: this.utterance } });
         this.inUtterance = false;
         if (data.reason === "misfire") {
           this.heldStartSec = this.uttStartSec;
@@ -390,6 +544,8 @@ export class VoiceSession extends DurableObject {
         break;
       case "latency":        // what the caller's screen showed for the last turn
         this.log.metric("Caller heard first audio", data.ms, { turn: this.turn?.id });
+        this.callLog.record("caller_latency", { turnId: this.turn?.id, data: { ms: data.ms } });
+        this.callLog.flushSoon();
         break;
     }
   }
@@ -405,6 +561,7 @@ export class VoiceSession extends DurableObject {
     if (utterance !== this.utterance || this.inUtterance) return;   // they kept talking; the next turn includes these words
     if (text.split(/\s+/).filter(Boolean).length < 2) return;      // a lone "yeah" or a cough
     this.log.info("Answering speech the VAD discarded", { text });
+    this.callLog.record("fragment_answered", { text });
     this.startTurn(true, { heard: text, t0 });
   }
 
@@ -414,7 +571,7 @@ export class VoiceSession extends DurableObject {
       this.log.info("Max LLM calls reached");
       this.send({ type: "limit_reached", reason: "turns" });
       this.client?.close(1000, "limit");
-      this.cleanup();
+      this.cleanup("max_llm_calls");
       return;
     }
     this.cancelTurn();
@@ -429,15 +586,23 @@ export class VoiceSession extends DurableObject {
       user: prompt,
       heard,
       reply: "",
+      finalText: "",
+      toolTrace: [],
+      reasoning: "",
       ttsChars: 0,
       flushes: 0,
       speechesDone: 0,
+      voiceStarted: false,
+      silentTail: null,
+      trimmedSilenceMs: 0,
     };
     this.turn = turn;
     this.send({ type: "new_turn", fragment: !!heard });
     this.runTurn(turn).catch((err) => {
       if (err.name === "AbortError" || turn.cancelled) return;
       this.log.error("Turn failed", err.message || err);
+      this.callLog.record("error", { turnId: turn.id, text: `Turn failed: ${err.message || err}` });
+      this.callLog.flushSoon();
       this.alert("a reply failed", err.message || err);
       this.send({ type: "error", message: String(err.message || err) });
     });
@@ -452,10 +617,22 @@ export class VoiceSession extends DurableObject {
         this.stats.dropped++;
         this.stats.droppedLlmCalls += turn.llmCalled ? 1 : 0;
         this.stats.droppedTtsChars += turn.ttsChars;
-        this.log.info("Turn dropped (caller kept talking)", { id: turn.id, stage, ttsChars: turn.ttsChars });
+        this.log.info("Turn dropped (caller kept talking)", { id: turn.id, stage, ttsChars: turn.ttsChars, user: turn.user, reply: turn.reply });
+        this.callLog.record("turn_dropped", {
+          turnId: turn.id,
+          text: turn.reply || null,
+          data: { stage, ttsChars: turn.ttsChars, user: turn.user, reply: turn.reply, tools: turn.tools },
+        });
+        this.callLog.flushSoon();
       } else if (!turn.done) {
         this.stats.interrupted++;
-        this.log.info("Turn interrupted", { id: turn.id, stage, ttsChars: turn.ttsChars });
+        this.log.info("Turn interrupted", { id: turn.id, stage, ttsChars: turn.ttsChars, user: turn.user, reply: turn.reply });
+        this.callLog.record("turn_interrupted", {
+          turnId: turn.id,
+          text: turn.reply || null,
+          data: { stage, ttsChars: turn.ttsChars, user: turn.user, reply: turn.reply, tools: turn.tools },
+        });
+        this.callLog.flushSoon();
       }
     }
     turn.cancelled = true;
@@ -476,7 +653,21 @@ export class VoiceSession extends DurableObject {
     turn.saved = true;
     this.stats.used++;
     this.lastReply = turn.reply;
-    this.history.push({ role: "user", content: turn.user }, { role: "assistant", content: turn.reply });
+    if (turn.toolTrace?.length) {
+      this.history.push(
+        { role: "user", content: turn.user },
+        ...turn.toolTrace,
+        { role: "assistant", content: turn.finalText || turn.reply },
+      );
+    } else {
+      this.history.push({ role: "user", content: turn.user }, { role: "assistant", content: turn.reply });
+    }
+    this.callLog.record("turn_saved", {
+      turnId: turn.id,
+      text: turn.reply,
+      data: { user: turn.user, reply: turn.reply, toolMessages: turn.toolTrace?.length || 0 },
+    });
+    this.callLog.flushSoon();
   }
 
   greet() {
@@ -490,15 +681,22 @@ export class VoiceSession extends DurableObject {
       turn.user = turn.heard ?? await this.utteranceText();
       turn.tStt = Date.now();
       if (turn.cancelled) return;
-      this.log.metric("STT", turn.tStt - turn.t0, { text: turn.user });
+      const sttMs = turn.tStt - turn.t0;
+      this.log.metric("STT", sttMs, { text: turn.user });
+      this.callLog.record("stt", { turnId: turn.id, text: turn.user, data: { ms: sttMs, fromFragment: !!turn.heard } });
       if (!turn.user) return;
       if (turn.echoRisk && looksLikeEcho(turn.user, this.lastReply)) {
         this.log.info("Ignored echo of our own voice", { heard: turn.user });
+        this.callLog.record("echo_ignored", { turnId: turn.id, text: turn.user, data: { lastReply: this.lastReply } });
+        this.callLog.flushSoon();
         return;
       }
       this.send({ type: "transcript", text: turn.user });
+    } else {
+      this.callLog.record("prompt", { turnId: turn.id, text: turn.user });
     }
 
+    const tools = this.canSearch ? [SEARCH_TOOL, READ_PAGE_TOOL] : [READ_PAGE_TOOL];
     const messages = [{ role: "system", content: systemPrompt(this.where, { canSearch: this.canSearch }) }, ...this.history, { role: "user", content: turn.user }];
     const ask = async (extra = {}) => {
       turn.llmCalled = true;
@@ -508,7 +706,7 @@ export class VoiceSession extends DurableObject {
         headers: { Authorization: `Bearer ${this.env.CEREBRAS_API_KEY}`, "Content-Type": "application/json" },
         body: JSON.stringify({
           model: LLM_MODEL, messages, stream: true, temperature: 0.9, reasoning_effort: LLM_REASONING,
-          ...(this.canSearch && { tools: TOOLS }), ...extra,
+          tools, ...extra,
         }),
         signal,
       });
@@ -524,17 +722,21 @@ export class VoiceSession extends DurableObject {
     // Whole sentences go to the voice: token-by-token input made Flux guess the intonation mid-sentence
     let unflushed = false;
     const speak = (text) => {
-      text = text.trim();
+      text = text.replace(/\s+/g, " ").trim();
       if (!text || turn.cancelled) return;
+      const clean = text;
       if (!turn.tFirstText) {
         turn.tFirstText = Date.now();
-        this.log.metric("LLM first sentence", turn.tFirstText - (turn.tStt ?? turn.t0));
+        const llmMs = turn.tFirstText - (turn.tStt ?? turn.t0);
+        this.log.metric("LLM first sentence", llmMs);
+        this.callLog.record("llm_first_sentence", { turnId: turn.id, data: { ms: llmMs } });
       } else {
         text = " " + text;
       }
       turn.ttsChars += text.length;
       this.stats.ttsChars += text.length;
       unflushed = true;
+      this.callLog.record("tts_sentence", { turnId: turn.id, text: clean });
       toVoice({ type: "Speak", text });
     };
     // Flux holds text until a Flush; each Flush gets one SpeechMetadata back when its audio is done
@@ -545,36 +747,42 @@ export class VoiceSession extends DurableObject {
       toVoice({ type: "Flush" });
     };
 
-    // Streams one LLM response into the voice, a sentence at a time. Returns the tool calls it asked for.
+    // Streams one LLM response into the voice, a sentence at a time. Returns its tool calls, text, and reasoning.
     let pending = "";
     const stream = async (res) => {
       const calls = [];
+      const meta = { reasoning: "" };
       let raw = "";
+      let text = "";
       let started = false;
-      for await (let token of sseTokens(res.body, calls)) {
+      for await (let token of sseTokens(res.body, calls, meta)) {
         if (turn.cancelled) break;
         // Reasoning normally arrives in a separate field; drop it if it ever leaks into the text
         raw += token;
         if (raw.trimStart().startsWith("<think>")) {
           const end = raw.indexOf("</think>");
           if (end === -1) continue;
+          meta.reasoning += raw.slice(raw.indexOf("<think>") + 7, end);
           token = raw = raw.slice(end + 8);
         }
         if (!started) {
           token = token.trimStart();
           if (!token) continue;
           started = true;
-          if (turn.reply) {                       // second pass after a search: join with a single space
+          if (turn.reply) {                       // second pass after a tool call: join with a single space
             turn.reply = turn.reply.trimEnd();
             token = " " + token;
           }
         }
         turn.reply += token;
+        text += token;
         pending += token;
         // A tool call written out as text instead of a real call: never read it aloud
         const leak = pending.indexOf("<tool_call");
         if (leak > -1) {
-          turn.reply = turn.reply.slice(0, turn.reply.length - (pending.length - leak));
+          const trim = pending.length - leak;
+          turn.reply = turn.reply.slice(0, turn.reply.length - trim);
+          text = text.slice(0, Math.max(0, text.length - trim));
           pending = pending.slice(0, leak);
           break;
         }
@@ -584,51 +792,89 @@ export class VoiceSession extends DurableObject {
           pending = m[2];
         }
       }
-      return calls;
+      if (meta.reasoning.trim()) {
+        turn.reasoning = turn.reasoning ? `${turn.reasoning}\n---\n${meta.reasoning.trim()}` : meta.reasoning.trim();
+      }
+      return { calls, text: text.trim(), reasoning: meta.reasoning.trim() };
     };
 
-    let calls = await stream(first);
-    if (!turn.cancelled && !turn.reply && !calls.length) {
+    let pass = await stream(first);
+    if (!turn.cancelled && !turn.reply && !pass.calls.length) {
       this.log.error("LLM returned an empty reply, asking again", { id: turn.id });
-      calls = await stream(await ask());
+      this.callLog.record("llm_empty_retry", { turnId: turn.id });
+      pass = await stream(await ask());
     }
     if (turn.cancelled) return;
 
-    if (calls.length) {
-      // Say something right away (unless the model already did), then search while it plays
+    for (let round = 0; round < MAX_TOOL_ROUNDS && pass.calls.length; round++) {
+      // Say something right away (unless the model already did), then run the tool while it plays
+      let assistantText = pass.text;
       if (!turn.reply) {
         const options = FILLERS.filter((f) => f !== this.lastFiller);   // never the same line twice in a row
-        turn.reply = pending = this.lastFiller = options[Math.floor(Math.random() * options.length)];
+        turn.reply = pending = assistantText = this.lastFiller = options[Math.floor(Math.random() * options.length)];
+        this.callLog.record("tool_filler", { turnId: turn.id, text: assistantText });
       }
       speak(pending);
       pending = "";
       flush();
-      const results = await Promise.all(calls.map((call) => this.webSearch(call, signal)));
+      for (const c of pass.calls) {
+        this.callLog.record("tool_call", { turnId: turn.id, text: c.name, data: { round, id: c.id, name: c.name, args: c.args } });
+      }
+      const results = await Promise.all(pass.calls.map((call) => this.runTool(call, signal, turn.id)));
       if (turn.cancelled) return;
-      turn.searches = calls.map((c) => c.args);
-      messages.push(
-        { role: "assistant", content: turn.reply, tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args } })) },
-        ...calls.map((c, i) => ({ role: "tool", tool_call_id: c.id, content: results[i] })),
+      turn.tools = [...(turn.tools || []), ...pass.calls.map((c) => `${c.name}:${c.args}`)];
+      const toolCalls = pass.calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args } }));
+      const toolMsgs = pass.calls.map((c, i) => ({ role: "tool", tool_call_id: c.id, content: results[i] }));
+      messages.push({ role: "assistant", content: assistantText, tool_calls: toolCalls }, ...toolMsgs);
+      turn.toolTrace.push(
+        { role: "assistant", content: assistantText, tool_calls: toolCalls },
+        ...pass.calls.map((c, i) => ({ role: "tool", tool_call_id: c.id, content: String(results[i] || "").slice(0, HISTORY_TOOL_MAX_CHARS) })),
       );
-      await stream(await ask({ tool_choice: "none" }));
+      const isLastRound = round === MAX_TOOL_ROUNDS - 1;
+      pass = await stream(await ask(isLastRound ? { tool_choice: "none" } : {}));
       if (turn.cancelled) return;
     }
     speak(pending);
     flush();
 
+    turn.finalText = pass.text;
     turn.reply = turn.reply.trim();
-    if (!turn.reply) this.log.error("LLM returned an empty reply", { id: turn.id });
+    if (!turn.reply) {
+      this.log.error("LLM returned an empty reply", { id: turn.id });
+      this.callLog.record("error", { turnId: turn.id, text: "LLM returned an empty reply" });
+    }
     turn.done = true;
+    this.maybeRotateTts(turn);
     this.send({ type: "response", text: turn.reply });
-    this.log.info("Turn done", { id: turn.id, speculative: !turn.committed, user: turn.user.slice(0, 80), reply: turn.reply.slice(0, 160), searches: turn.searches });
+    this.log.info("Turn done", { id: turn.id, speculative: !turn.committed, user: turn.user, reply: turn.reply, tools: turn.tools });
+    this.callLog.record("turn_done", {
+      turnId: turn.id,
+      text: turn.reply,
+      data: {
+        speculative: !turn.committed,
+        user: turn.user,
+        reply: turn.reply,
+        reasoning: turn.reasoning || undefined,
+        tools: turn.tools,
+        ttsChars: turn.ttsChars,
+      },
+    });
+    this.callLog.flushSoon();
     this.saveTurn(turn);
   }
 
-  // Perplexity Search, kept tight: top three results, short snippets
-  async webSearch(call, signal) {
+  runTool(call, signal, turnId) {
+    if (call.name === "web_search") return this.webSearch(call, signal, turnId);
+    if (call.name === "read_page") return this.readPage(call, signal, turnId);
+    return Promise.resolve("Unknown tool.");
+  }
+
+  // Perplexity Search, kept tight: top three results, short snippets + URLs for optional read_page follow-up
+  async webSearch(call, signal, turnId) {
+    if (!this.canSearch) return "Web search is unavailable right now.";
     let query = "";
     try { query = JSON.parse(call.args).query || ""; } catch {}
-    if (call.name !== "web_search" || !query) return "Invalid search request.";
+    if (!query) return "Invalid search request.";
     const t = Date.now();
     try {
       const res = await fetch(SEARCH_URL, {
@@ -639,26 +885,138 @@ export class VoiceSession extends DurableObject {
       });
       if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 160)}`);
       const { results = [] } = await res.json();
-      this.log.metric("Web search", Date.now() - t, { query, results: results.length });
-      return results
-        .map((r) => `${r.title} (${r.date || "undated"}): ${String(r.snippet || "").replace(/\s+/g, " ").slice(0, 500)}`)
+      const ms = Date.now() - t;
+      const formatted = results
+        .map((r) => `${r.title} (${r.date || "undated"})${r.url ? ` [${r.url}]` : ""}: ${String(r.snippet || "").replace(/\s+/g, " ").slice(0, 500)}`)
         .join("\n") || "No results.";
+      this.log.metric("Web search", ms, { query, results: results.length });
+      this.callLog.record("tool_result", {
+        turnId,
+        text: formatted,
+        data: { name: "web_search", query, ms, resultsCount: results.length },
+      });
+      this.callLog.flushSoon();
+      return formatted;
     } catch (err) {
       if (err.name === "AbortError") throw err;
       this.log.error("Web search failed", err.message);
+      this.callLog.record("tool_error", { turnId, text: err.message, data: { name: "web_search", query } });
+      this.callLog.flushSoon();
       this.alert("web search failed", err.message);
       return "The search failed. Tell the caller you couldn't look it up right now.";
     }
   }
 
+  // Full-page reader:
+  //   Tier 1: direct fetch with Accept: text/markdown (native markdown sites, 0 proxy overhead, no shared-IP 429s)
+  //   Tier 2: Cloudflare Workers AI env.AI.toMarkdown() on fetched HTML (free, native on our Worker)
+  //   Tier 3: r.jina.ai -> markdown.new fallback for JS-only shells or blocked HTML
+  async readPage(call, signal, turnId) {
+    let rawUrl = "";
+    try { rawUrl = JSON.parse(call.args).url || ""; } catch {}
+    const targetUrl = normalizePublicUrl(rawUrl);
+    if (!targetUrl) {
+      this.callLog.record("tool_error", { turnId, text: "Invalid or non-public URL", data: { name: "read_page", rawUrl } });
+      return "Invalid or non-public URL.";
+    }
+    const t = Date.now();
+    const errors = [];
+    const finish = (reader, text) => {
+      const cleaned = text.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim().slice(0, PAGE_MAX_CHARS);
+      const ms = Date.now() - t;
+      this.log.metric("Read page", ms, { url: targetUrl, reader, chars: cleaned.length });
+      this.callLog.record("tool_result", {
+        turnId,
+        text: cleaned,
+        data: { name: "read_page", url: targetUrl, reader, ms, chars: cleaned.length, fallbackErrors: errors.length ? errors : undefined },
+      });
+      this.callLog.flushSoon();
+      return cleaned;
+    };
+
+    // Tier 1 & 2: direct fetch (+ Workers AI toMarkdown for HTML)
+    try {
+      const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(DIRECT_FETCH_TIMEOUT_MS)]);
+      const res = await fetch(targetUrl, {
+        headers: {
+          Accept: "text/markdown, text/html;q=0.9, text/plain;q=0.8, */*;q=0.1",
+          "User-Agent": "Mozilla/5.0 (compatible; Relay/1.0; +https://relay.nagy.im)",
+        },
+        redirect: "follow",
+        signal: reqSignal,
+      });
+      if (res.url && !normalizePublicUrl(res.url)) {
+        errors.push("direct:blocked-redirect");
+      } else if (!res.ok) {
+        errors.push(`direct:${res.status}`);
+      } else {
+        const ct = (res.headers.get("content-type") || "").toLowerCase();
+        const body = (await res.text()).slice(0, PAGE_HTML_MAX_BYTES);
+        if (ct.includes("text/markdown") || ct.includes("text/plain")) {
+          if (!isUnusablePage(body)) return finish("direct-markdown", body);
+          errors.push("direct-markdown:unusable");
+        } else if (this.env.AI && (ct.includes("text/html") || ct.includes("application/xhtml") || !ct)) {
+          try {
+            const converted = await this.env.AI.toMarkdown([
+              { name: "page.html", blob: new Blob([body], { type: "text/html" }) },
+            ]);
+            const md = converted?.[0]?.data || "";
+            if (!isUnusablePage(md)) return finish("cf-ai-toMarkdown", md);
+            errors.push("cf-ai-toMarkdown:unusable");
+          } catch (err) {
+            if (signal.aborted) throw err;
+            errors.push(`cf-ai-toMarkdown:${err.message}`);
+          }
+        } else {
+          errors.push(`direct:unsupported-ct(${ct.split(";")[0]})`);
+        }
+      }
+    } catch (err) {
+      if (signal.aborted) throw err;
+      errors.push(`direct:${err.name === "TimeoutError" ? "timeout" : err.message}`);
+    }
+
+    // Tier 3: external reader fallbacks (for JS-rendered SPAs or direct bot blocks)
+    for (const reader of PAGE_READERS) {
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      try {
+        const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(reader.timeoutMs)]);
+        const res = await fetch(reader.build(targetUrl), {
+          headers: { Accept: "text/markdown, text/plain;q=0.9, */*;q=0.1" },
+          signal: reqSignal,
+        });
+        if (!res.ok) {
+          errors.push(`${reader.name}:${res.status}`);
+          continue;
+        }
+        const text = await res.text();
+        if (isUnusablePage(text)) {
+          errors.push(`${reader.name}:unusable`);
+          continue;
+        }
+        return finish(reader.name, text);
+      } catch (err) {
+        if (signal.aborted) throw err;
+        errors.push(`${reader.name}:${err.name === "TimeoutError" ? "timeout" : err.message}`);
+      }
+    }
+    this.log.error("Read page failed", { url: targetUrl, errors });
+    this.callLog.record("tool_error", { turnId, text: errors.join(", "), data: { name: "read_page", url: targetUrl, errors } });
+    this.callLog.flushSoon();
+    return "Couldn't read that page right now. Tell the caller plainly.";
+  }
+
   // ---------------------------------------------------------------- Lifecycle
 
-  cleanup() {
+  cleanup(endReason = "client_close") {
     if (this.ended) return;
     this.ended = true;
     clearTimeout(this.idleTimer);
     clearTimeout(this.maxCallTimer);
     this.cancelTurn();
+    const durationSec = Math.round((Date.now() - this.startedAt) / 1000);
+    this.log.info("Call summary", { callId: this.callId, endReason, seconds: durationSec, turns: this.turnCount, ...this.stats });
+    this.callLog.finish({ endReason, durationSec, turns: this.turnCount, stats: this.stats, history: this.history });
     for (const ws of [this.tts, this.stt]) {
       try { ws?.close(); } catch {}
     }
@@ -668,12 +1026,13 @@ export class VoiceSession extends DurableObject {
   }
 
   webSocketClose(ws, code, reason) {
-    this.cleanup();
-    this.log.info("Call summary", { seconds: Math.round((Date.now() - this.startedAt) / 1000), turns: this.turnCount, ...this.stats });
+    this.callLog.record("ws_close", { data: { code, reason } });
+    this.cleanup("client_close");
   }
 
   webSocketError(ws, error) {
     this.log.error("Client socket error", error);
-    this.cleanup();
+    this.callLog.record("error", { text: `Client socket error: ${error?.message || String(error)}` });
+    this.cleanup("ws_error");
   }
 }

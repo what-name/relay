@@ -6,7 +6,7 @@ A voice AI you talk to in your browser. It answers about half a second after you
 
 - **About 0.5 s** from the end of your sentence to its voice. Every reply shows its own timing on screen, split into speech-to-text, LLM, voice and network.
 - **It starts answering before you finish.** The pipeline starts on the first moment of silence. If you keep talking, it throws that draft away.
-- **Web search in about 200 ms**, with a quick "let me check" so the call doesn't go quiet.
+- **Web search in about 200 ms + full-page reading**, with a quick "let me check" so the call doesn't go quiet (`web_search` via Perplexity, `read_page` via native `Accept: text/markdown` + Cloudflare Workers AI `toMarkdown()`).
 
 ![Relay](frontend/preview.jpg)
 
@@ -32,7 +32,7 @@ speaker ◀── 24 kHz audio ────── held in the browser until you'
 
 A typical voice agent waits for a stretch of silence before it starts thinking. Relay uses that silence to get the answer ready.
 
-**Web search.** The LLM has one tool, `web_search`. When it uses it, Relay says a short line like "Let me look that up" and runs the search while that line plays. Perplexity returns three results with brief snippets, and a second LLM pass turns them into a one- or two-sentence answer. In testing, the answer was always ready before the "let me check" line ended.
+**Web search and page reading.** The LLM has two tools: `web_search` (Perplexity, three dated snippets + URLs) and `read_page` (direct `Accept: text/markdown` fetch → Cloudflare Workers AI `toMarkdown()` on HTML, with `r.jina.ai` / `markdown.new` fallback for JS-only pages). When a tool runs, Relay says a short line like "Let me look that up" while it fetches, then turns the result into a one- or two-sentence spoken answer.
 
 **Interruptions and echo.** Talk over Relay and it stops. If the microphone picks up Relay's own voice, the browser mutes playback for a moment to check. Echo stops right away; a real person keeps talking.
 

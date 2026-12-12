@@ -1,0 +1,15 @@
+# Relay
+
+> Open-source browser voice AI prototype on Cloudflare Workers + Durable Objects, Deepgram Nova-3/Flux, Cerebras Qwen 3.8 27B, Perplexity Search, and Workers AI page reading. Built by Chris Nagy.
+
+Base URL: https://relay.nagy.im/
+
+## Pages
+
+- [Overview](index.md): Architecture, speculative turn-taking, live tools (`web_search`, `read_page`), and stack
+
+## Links
+
+- [Live Demo](https://relay.nagy.im): Browser voice interface (requires microphone)
+- [GitHub Repository](https://github.com/what-name/relay): Full MIT-licensed source code and latency benchmarks
+- [Chris Nagy](https://nagy.im): Author site and other projects ([llms.txt](https://nagy.im/llms.txt))
