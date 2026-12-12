@@ -25,11 +25,13 @@ Browser voice AI on Cloudflare Workers + Durable Objects. The goal is the shorte
 
 ## Logs
 
-Full persistent per-call logs (untruncated transcripts, sentences, tool calls + results, reasoning, timings, errors) live in the `relay-logs` D1 database:
+Full persistent per-call and visitor logs (platform, referrer, client mic/hardware info, untruncated transcripts, sentences, tool calls + results, reasoning, timings, page visits, and client/WS errors) live in the `relay-logs` D1 database:
 
 ```bash
-node scripts/logs.mjs          # recent calls
+node scripts/logs.mjs          # recent calls (with platform, location, referrer)
 node scripts/logs.mjs latest   # full transcript + events for the latest call (--all for raw VAD ticks)
+node scripts/logs.mjs visits   # recent page visits, markdown fetches, and client/WS errors
+node scripts/logs.mjs errors   # client-side mic/VAD/WS failures and 429/403 rejections
 ```
 
 Live tail:

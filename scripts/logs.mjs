@@ -1,7 +1,9 @@
 #!/usr/bin/env node
-// Inspect full Relay call logs stored in Cloudflare D1 (relay-logs).
+// Inspect full Relay call and visitor logs stored in Cloudflare D1 (relay-logs).
 // Usage:
-//   node scripts/logs.mjs                  # list 15 most recent calls
+//   node scripts/logs.mjs                  # list 15 most recent calls (with platform, location, referrer)
+//   node scripts/logs.mjs visits [N]       # list recent site visits, markdown fetches, and client/WS errors
+//   node scripts/logs.mjs errors [N]       # list recent client/WS errors and 429/403 rejections
 //   node scripts/logs.mjs latest           # dump full latest call (every turn, sentence, tool call/result, timing)
 //   node scripts/logs.mjs latest --all     # also include raw VAD speech_start/pause/resume/speech_end ticks
 //   node scripts/logs.mjs <id-prefix>      # dump a specific call by ID prefix
@@ -11,6 +13,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parsePlatform } from "../src/call-log.js";
 
 const REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const VAD_NOISE = new Set(["speech_start", "pause", "resume", "speech_end", "speech_cancel", "turn_saved", "ws_close"]);
@@ -52,29 +55,61 @@ function formatRelMs(ts, baseTs) {
   return `+${sec.padStart(6)}s`;
 }
 
+function shortRef(ref) {
+  if (!ref) return "-";
+  try {
+    const u = new URL(ref);
+    return `${u.hostname}${u.pathname === "/" ? "" : u.pathname}`.slice(0, 24);
+  } catch {
+    return String(ref).slice(0, 24);
+  }
+}
+
 function printCallList(rows) {
   if (!rows.length) {
     console.log("No calls logged yet.");
     return;
   }
-  console.log("ID         | Started (UTC)            | Where           | Dur  | Turns | End");
-  console.log("-----------+--------------------------+-----------------+------+-------+-------------");
+  console.log("ID         | Started (UTC)       | Platform        | Where           | Dur  | Turns | End          | Ref");
+  console.log("-----------+---------------------+-----------------+-----------------+------+-------+--------------+------------------");
   for (const r of rows) {
     const id = String(r.id).slice(0, 10);
-    const started = String(r.started_at || "").slice(0, 24).padEnd(24);
+    const started = String(r.started_at || "").replace("T", " ").slice(0, 19);
+    const plat = String(r.platform || parsePlatform(r.user_agent || "")).slice(0, 15).padEnd(15);
     const where = `${r.city || "?"}, ${r.country || "?"}`.slice(0, 15).padEnd(15);
     const dur = r.duration_sec != null ? `${r.duration_sec}s`.padStart(4) : "live";
     const turns = String(r.turns ?? 0).padStart(5);
-    const end = r.end_reason || "(in progress)";
-    console.log(`${id} | ${started} | ${where} | ${dur} | ${turns} | ${end}`);
+    const end = String(r.end_reason || "(active)").slice(0, 12).padEnd(12);
+    const ref = shortRef(r.referer);
+    console.log(`${id} | ${started} | ${plat} | ${where} | ${dur} | ${turns} | ${end} | ${ref}`);
+  }
+}
+
+function printSiteEvents(rows) {
+  if (!rows.length) {
+    console.log("No site events logged yet.");
+    return;
+  }
+  console.log("Time (UTC)          | Kind                     | Platform        | Where           | Ref / Details");
+  console.log("--------------------+--------------------------+-----------------+-----------------+---------------------------");
+  for (const r of rows) {
+    const ts = String(r.ts || "").replace("T", " ").slice(0, 19);
+    const kind = String(r.kind || "").slice(0, 24).padEnd(24);
+    const plat = String(r.platform || parsePlatform(r.user_agent || "")).slice(0, 15).padEnd(15);
+    const where = `${r.city || "?"}, ${r.country || "?"}`.slice(0, 15).padEnd(15);
+    const extra = [r.referer ? `ref=${shortRef(r.referer)}` : "", r.data_json || ""].filter(Boolean).join(" ");
+    console.log(`${ts} | ${kind} | ${plat} | ${where} | ${extra.slice(0, 100)}`);
   }
 }
 
 function printCallDetail(call, events, showAll) {
+  const plat = call.platform || parsePlatform(call.user_agent || "");
   console.log(`=== CALL ${call.id} ===`);
   console.log(`Started:   ${call.started_at} (${call.local_time || "unknown local"})`);
   console.log(`Ended:     ${call.ended_at || "(still active / no close)"} · duration=${call.duration_sec ?? "?"}s · reason=${call.end_reason || "?"}`);
-  console.log(`Location:  ${call.city}, ${call.country} (edge ${call.edge} → server ${call.server})`);
+  console.log(`Platform:  ${plat}${call.referer ? ` · ref=${call.referer}` : ""}`);
+  console.log(`Location:  ${call.city}${call.region ? `, ${call.region}` : ""}, ${call.country} (edge ${call.edge} → server ${call.server}${call.asn_org ? ` · ${call.asn_org}` : ""})`);
+  if (call.client_json) console.log(`Client HW: ${call.client_json}`);
   if (call.user_agent) console.log(`UA:        ${call.user_agent}`);
   if (call.stats_json) console.log(`Stats:     ${call.stats_json}`);
   console.log("");
@@ -92,6 +127,9 @@ function printCallDetail(call, events, showAll) {
     switch (ev.kind) {
       case "session_start":
         console.log(`${t} ${turn} SESSION_START`);
+        break;
+      case "client_info":
+        console.log(`${t} ${turn} CLIENT_INFO: ${ev.data_json}`);
         break;
       case "stt":
         console.log(`${t} ${turn} YOU (${data?.ms ?? "?"}ms${data?.fromFragment ? ", fragment" : ""}): ${ev.text}`);
@@ -159,16 +197,32 @@ const showAll = rawArgs.includes("--all");
 const positional = rawArgs.filter((a) => !a.startsWith("--"));
 const cmd = positional[0] || "list";
 
-if (cmd === "list") {
-  const limit = Number(positional[1]) || 15;
+if (cmd === "list" || /^\d+$/.test(cmd)) {
+  const limit = Number(cmd === "list" ? positional[1] : cmd) || 15;
   const rows = queryD1(
-    `SELECT id, started_at, city, country, duration_sec,
+    `SELECT id, started_at, platform, city, country, duration_sec, referer, user_agent,
             CASE WHEN turns > 0 THEN turns ELSE (SELECT COUNT(DISTINCT turn_id) FROM events WHERE call_id = calls.id AND turn_id IS NOT NULL) END AS turns,
             end_reason
      FROM calls ORDER BY started_at DESC LIMIT ${limit};`,
     isLocal,
   );
   printCallList(rows);
+} else if (cmd === "visits" || cmd === "events") {
+  const limit = Number(positional[1]) || 25;
+  const rows = queryD1(
+    `SELECT ts, kind, path, platform, city, country, referer, user_agent, data_json
+     FROM site_events ORDER BY id DESC LIMIT ${limit};`,
+    isLocal,
+  );
+  printSiteEvents(rows);
+} else if (cmd === "errors") {
+  const limit = Number(positional[1]) || 25;
+  const rows = queryD1(
+    `SELECT ts, kind, path, platform, city, country, referer, user_agent, data_json
+     FROM site_events WHERE kind LIKE 'client:%' OR kind LIKE 'ws_%' ORDER BY id DESC LIMIT ${limit};`,
+    isLocal,
+  );
+  printSiteEvents(rows);
 } else if (cmd === "latest") {
   const calls = queryD1(`SELECT * FROM calls ORDER BY started_at DESC LIMIT 1;`, isLocal);
   if (!calls.length) {

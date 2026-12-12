@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { Logger } from "./logger.js";
-import { CallLog } from "./call-log.js";
+import { CallLog, parsePlatform } from "./call-log.js";
 import { systemPrompt, GREETING } from "./persona.js";
 
 // Speech in and out both run on Deepgram's EU endpoint, next to the Durable Object in Western Europe.
@@ -9,6 +9,7 @@ const DEEPGRAM = "https://api.eu.deepgram.com";
 const STT_PARAMS = "model=nova-3&encoding=linear16&sample_rate=16000&interim_results=true&smart_format=true&endpointing=false";
 const TTS_MODEL = "flux-elise-en";
 const TTS_SPEED = 1.05;                 // slightly faster than default reads more like a real conversation
+const TTS_EXPRESSIVITY = 1;             // slightly livelier pitch contour than Elise's flat default (0)
 
 // Qwen 3.8 27B on Cerebras with a short reasoning pass. With reasoning fully off, Qwen 3.8 returned
 // empty replies on most turns (on Cerebras and Groq alike). "low" costs ~100 ms; "medium" was no more accurate
@@ -246,7 +247,10 @@ export class VoiceSession extends DurableObject {
 
     const h = (k, d) => request.headers.get(k) || d;
     this.where = { city: h("X-City", "an unknown city"), country: h("X-Country", "somewhere"), edge: h("X-Colo", "a nearby"), server: "a nearby" };
+    const region = h("X-Region", "");
     const tz = h("X-Timezone", "UTC");
+    const asnOrg = h("X-Asn-Org", "");
+    const referer = h("X-Referer", "");
     // The date matters for search queries: without it the model searched for "2025" results
     try {
       this.where.localTime = new Date().toLocaleString("en-US", { timeZone: tz, weekday: "long", month: "long", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
@@ -273,8 +277,9 @@ export class VoiceSession extends DurableObject {
       located,
     ]);
     const userAgent = request.headers.get("User-Agent") || "";
-    this.log.info("Session started", { callId: this.callId, ...this.where, canSearch: this.canSearch });
-    this.callLog.start({ ...this.where, userAgent });
+    const platform = parsePlatform(userAgent);
+    this.log.info("Session started", { callId: this.callId, platform, ...this.where, region, asnOrg, canSearch: this.canSearch });
+    this.callLog.start({ platform, ...this.where, region, timezone: tz, asnOrg, referer, userAgent });
     this.resetIdle();
     this.maxCallTimer = setTimeout(() => {
       this.log.info("Max call duration reached");
@@ -324,8 +329,10 @@ export class VoiceSession extends DurableObject {
   // ---------------------------------------------------------------- STT (Deepgram Nova-3, streaming)
 
   async connectStt() {
+    const t0 = Date.now();
     const ws = await openSocket(`${DEEPGRAM}/v1/listen?${STT_PARAMS}`, this.env.DEEPGRAM_API_KEY);
     this.stt = ws;
+    this.callLog.record("stt_connect", { data: { ms: Date.now() - t0 } });
     this.sttSentBytes = 0;   // word timestamps restart with every new stream
     this.words = [];
     this.uttStartSec = 0;
@@ -383,7 +390,7 @@ export class VoiceSession extends DurableObject {
 
   connectTts() {
     const t0 = Date.now();
-    const url = `${DEEPGRAM}/v2/speak?model=${TTS_MODEL}&encoding=linear16&sample_rate=24000&speed=${TTS_SPEED}`;
+    const url = `${DEEPGRAM}/v2/speak?model=${TTS_MODEL}&encoding=linear16&sample_rate=24000&speed=${TTS_SPEED}&expressivity=${TTS_EXPRESSIVITY}`;
     const ready = openSocket(url, this.env.DEEPGRAM_API_KEY).then((ws) => {
       if (this.ended) { try { ws.close(); } catch {} return null; }
       const connectMs = Date.now() - t0;
@@ -547,6 +554,14 @@ export class VoiceSession extends DurableObject {
         this.callLog.record("caller_latency", { turnId: this.turn?.id, data: { ms: data.ms } });
         this.callLog.flushSoon();
         break;
+      case "client_info": {
+        const { type: _t, ...info } = data;
+        this.callLog.setClientInfo(info);
+        break;
+      }
+      case "cc_toggle":
+        this.callLog.record("cc_toggle", { data: { on: !!data.on } });
+        break;
     }
   }
 
@@ -666,6 +681,11 @@ export class VoiceSession extends DurableObject {
       turnId: turn.id,
       text: turn.reply,
       data: { user: turn.user, reply: turn.reply, toolMessages: turn.toolTrace?.length || 0 },
+    });
+    this.callLog.checkpoint({
+      durationSec: Math.round((Date.now() - this.startedAt) / 1000),
+      turns: this.turnCount,
+      stats: this.stats,
     });
     this.callLog.flushSoon();
   }

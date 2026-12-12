@@ -66,6 +66,23 @@ function sendJson(msg) {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
+function reportClientEvent(kind, detail = {}) {
+    try {
+        const body = JSON.stringify({
+            kind,
+            referrer: document.referrer || null,
+            viewport: { w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 },
+            language: navigator.language || null,
+            ...detail,
+        });
+        if (navigator.sendBeacon) {
+            navigator.sendBeacon('/api/client-log', new Blob([body], { type: 'application/json' }));
+        } else {
+            fetch('/api/client-log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true }).catch(() => {});
+        }
+    } catch {}
+}
+
 // --- HUD + captions --------------------------------------------------
 
 function showLatency(totalMs, m) {
@@ -87,6 +104,7 @@ function caption(who, text) {
 $('cc-toggle').addEventListener('click', () => {
     const on = $('captions').classList.toggle('cc-on');
     $('cc-toggle').classList.toggle('on', on);
+    sendJson({ type: 'cc_toggle', on });
 });
 
 // --- Interrupts --------------------------------------------------------
@@ -135,17 +153,23 @@ $('main-status').addEventListener('click', function () {
 });
 
 async function startCall() {
+    let stage = 'init';
     try {
         const statusEl = $('main-status');
         statusEl.textContent = 'CONNECTING';
         statusEl.classList.remove('pre-call');
         $('connection-status').textContent = 'CONNECTING';
 
+        stage = 'audio_context';
         audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        audioContext.resume().catch(() => {});
+
+        stage = 'get_user_media';
         mediaStream = await navigator.mediaDevices.getUserMedia({
             audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
         });
 
+        stage = 'mic_vad';
         vadInstance = await vad.MicVAD.new({
             model: 'v5',                 // 32 ms frames (legacy model uses 96 ms)
             stream: mediaStream,
@@ -175,6 +199,15 @@ async function startCall() {
             },
             onFrameProcessed: (probs) => {
                 if (!isSpeechActive) return;
+                // Confirm real human interrupt mid-utterance once active speech continues >= 350 ms after
+                // muting AI, instead of holding interruptDeferred until speech_end (which blocked speculative pause
+                // and cost +300 ms on interrupt turns). Only fires while speech is actively continuing (not during silence).
+                if (interruptDeferred && speechIsReal && silenceStart === null && probs.isSpeech >= VAD_NEGATIVE && Date.now() - deferredMuteTime >= 350) {
+                    interruptDeferred = false;
+                    deferredMuteTime = null;
+                    executeInterrupt();
+                    if (aiGainNode) aiGainNode.gain.value = 1;
+                }
                 if (probs.isSpeech < VAD_NEGATIVE && silenceStart === null) {
                     silenceStart = performance.now();
                     // Only real speech starts a turn, and not while echo is being verified
@@ -251,6 +284,7 @@ async function startCall() {
         });
         vadInstance.start();
 
+        stage = 'websocket';
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
         ws.binaryType = 'arraybuffer';
@@ -259,6 +293,27 @@ async function startCall() {
             isConnected = true;
             gateOpen = true; // let the greeting play
             awaitingNewTurn = false;
+            if (audioContext && audioContext.state === 'suspended') audioContext.resume().catch(() => {});
+
+            const track = mediaStream?.getAudioTracks?.()[0];
+            const s = track?.getSettings?.() || {};
+            sendJson({
+                type: 'client_info',
+                viewport: { w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 },
+                audioSampleRate: audioContext?.sampleRate || null,
+                audioState: audioContext?.state || null,
+                micLabel: track?.label || null,
+                micSettings: {
+                    sampleRate: s.sampleRate ?? null,
+                    channelCount: s.channelCount ?? null,
+                    echoCancellation: s.echoCancellation ?? null,
+                    noiseSuppression: s.noiseSuppression ?? null,
+                    autoGainControl: s.autoGainControl ?? null,
+                },
+                language: navigator.language || null,
+                timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || null,
+                referrer: document.referrer || null,
+            });
 
             micAnalyserNode = audioContext.createAnalyser();
             micAnalyserNode.fftSize = 512;
@@ -328,15 +383,28 @@ async function startCall() {
             }
         };
 
-        ws.onerror = (error) => console.error('[WS] Error:', error);
-        ws.onclose = () => endCall();
+        ws.onerror = (error) => {
+            console.error('[WS] Error:', error);
+            reportClientEvent('ws_error', { connected: isConnected });
+        };
+        ws.onclose = (ev) => {
+            if (!isEndingCall && ev && ev.code !== 1000) {
+                reportClientEvent('ws_closed_unexpected', { code: ev.code, reason: ev.reason || null, wasClean: !!ev.wasClean });
+            }
+            endCall();
+        };
 
     } catch (error) {
         console.error('Failed to start call:', error);
+        reportClientEvent('call_start_failed', { stage, name: error?.name || null, message: String(error?.message || error) });
         const statusEl = $('main-status');
         statusEl.textContent = 'START CALL';
         statusEl.classList.add('pre-call');
         $('connection-status').textContent = 'OFFLINE';
+        if (mediaStream) {
+            mediaStream.getTracks().forEach(track => track.stop());
+            mediaStream = null;
+        }
         if (audioContext) {
             audioContext.close();
             audioContext = null;
@@ -381,13 +449,18 @@ function startAudioCapture() {
         ws.send(out.buffer);
     };
 
+    const sink = audioContext.createGain();
+    sink.gain.value = 0; // keep onaudioprocess ticking on Safari/Chrome with zero speaker bleed
     source.connect(processor);
-    processor.connect(audioContext.destination);
-    audioCapture = { source, processor };
+    processor.connect(sink);
+    sink.connect(audioContext.destination);
+    audioCapture = { source, processor, sink };
 }
 
 // Server sends 24 kHz Int16 PCM chunks; schedule them back to back.
 function playAudio(arrayBuffer) {
+    if (!audioContext) return;
+    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
     const int16 = new Int16Array(arrayBuffer);
     const float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / (int16[i] < 0 ? 0x8000 : 0x7FFF);
@@ -458,6 +531,7 @@ async function endCall() {
     if (audioCapture) {
         audioCapture.processor.disconnect();
         audioCapture.source.disconnect();
+        audioCapture.sink?.disconnect();
         audioCapture = null;
     }
     if (mediaStream) {
@@ -484,3 +558,11 @@ async function endCall() {
     vizShutdown();
     isEndingCall = false;
 }
+
+// iOS Safari reliability: cleanly close calls on tab swipe/navigation, and resume audio if foregrounded
+window.addEventListener('pagehide', () => { if (isConnected) endCall(); });
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && isConnected && audioContext && audioContext.state === 'suspended') {
+        audioContext.resume().catch(() => {});
+    }
+});
