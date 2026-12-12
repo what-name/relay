@@ -106,21 +106,26 @@ To deploy to your own Cloudflare account:
 ```bash
 npx wrangler secret put DEEPGRAM_API_KEY
 npx wrangler secret put CEREBRAS_API_KEY
-npx wrangler secret put PERPLEXITY_API_KEY   # optional
+npx wrangler secret put GROQ_API_KEY         # optional: LLM failover
+npx wrangler secret put PERPLEXITY_API_KEY   # optional: web_search tool
 npx wrangler deploy
 ```
 
-If the voice provider fails, the page says so and shows the conversation as text. Optional `GROQ_API_KEY` enables automatic LLM failover if Cerebras degrades; `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` send failure alerts to Telegram.
+If the voice provider fails, the page says so and shows the conversation as text. Optional `GROQ_API_KEY` enables automatic LLM failover if Cerebras degrades; `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` send failure alerts to Telegram. For persistent call/visitor logs, create a D1 database (`npx wrangler d1 create relay-logs` + `npx wrangler d1 execute relay-logs --remote --file=./schema.sql`), or remove `[[d1_databases]]` from `wrangler.toml`.
 
 ## Files
 
 ```
-src/worker.js          Serves the page and gives each call its own Durable Object
-src/voice-session.js   The call: speech-to-text, LLM with web search, voice, turn-taking, timing
+src/worker.js          Serves HTML + Accept: text/markdown, visitor logging, and /ws -> Durable Object
+src/voice-session.js   The call: STT, Cerebras->Groq LLM, web_search/read_page, Flux TTS, timing
+src/call-log.js        Non-blocking D1 call and site-event logger (optional LOGS_DB binding)
 src/persona.js         Relay's personality and what it knows about the call
-src/logger.js          Log lines for `wrangler tail`
-frontend/app.js        Microphone, voice detector, buffered playback, timing display
-frontend/visualizer.js Audio visualizer
+src/logger.js          Structured console log lines for `wrangler tail`
+frontend/app.js        Mic capture, Silero VAD v5 (jsDelivr->unpkg failover), playback, timing HUD
+frontend/visualizer.js 3D audio spectrogram visualizer
+frontend/index.md      LLM-readable site overview (+ frontend/llms.txt)
+schema.sql             D1 tables (calls, events, site_events)
+scripts/logs.mjs       CLI to list/inspect persisted D1 calls, visits, and client errors
 ```
 
 ## License
