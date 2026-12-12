@@ -645,6 +645,9 @@ async function endCall() {
     deferredMuteTime = null;
 
     vizShutdown();
+    $('hud').classList.remove('visible');
+    $('captions').classList.remove('has-text');
+    $('voice-banner').classList.remove('visible');
     if (callNoticeReason) {
         showNotice(callNoticeReason);
         callNoticeReason = null;

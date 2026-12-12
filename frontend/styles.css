@@ -165,7 +165,7 @@ canvas {
     bottom: 40px;
     left: 40px;
     opacity: 0;
-    transition: opacity 0.5s;
+    transition: opacity 0.15s;
 }
 
 .hud.visible { opacity: 1; }
